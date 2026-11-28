@@ -206,6 +206,20 @@ fi
 if [ -e "$share_dir/dir-put" ]; then
   fail "share put created a file for a directory source"
 fi
+"$bin" -H files share put -- "$client/tree/leaf.txt" /dash-put >/dev/null ||
+  fail "share put after --"
+[ "$("$bin" -H files share cat /dash-put)" = "leaf" ] ||
+  fail "share put after -- wrote the wrong bytes"
+
+mkdir -p "$client/many"
+for i in $(seq 1 20); do printf 'f%s\n' "$i" > "$client/many/f$i"; done
+"$bin" -H files share push "$client/many" /many >/dev/null ||
+  fail "share push of many files"
+[ "$(ls "$share_dir/many" | wc -l)" = 20 ] || fail "share push missed files"
+"$bin" -H files share pull /many "$client/many-back" >/dev/null ||
+  fail "share pull of many files"
+diff -r "$client/many" "$client/many-back" >/dev/null ||
+  fail "share pull changed a tree"
 "$bin" -H files --json share push "$client/tree/leaf.txt" /up/leaf.txt |
   grep -q '"action":"push"' || fail "share push --json"
 ok "bash runs on the host, push/pull walk a tree"

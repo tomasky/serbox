@@ -90,10 +90,22 @@ async fn serve_info(port : Int32, token : String) -> @json.Json {
 }
 
 ///|
-/// One request handler: authenticate, read the argv, run it, stream it back.
+/// How long a client has to send its token and its first request before the
+/// daemon drops the connection.
+const SERVE_HANDSHAKE_TIMEOUT_MS : Int32 = 10000
+
+///|
+/// How long the daemon waits for the next request on an open connection, or for
+/// the next upload frame, before giving up. A stalled peer must not pin a task.
+const SERVE_IDLE_TIMEOUT_MS : Int32 = 60000
+
+///|
+/// One connection: authenticate, then answer requests until the client is done.
+/// A box command ends the connection; a share daemon keeps it open, so `push`
+/// and `pull` can copy a whole tree over one socket.
 async fn serve_connection(conn : @socket.Tcp) -> Unit {
   let token = serve_token(false) catch { _ => return }
-  let auth = conn.read_until("\n") catch { _ => return }
+  let auth = serve_read_line(conn, SERVE_HANDSHAKE_TIMEOUT_MS)
   let auth_json = match auth {
     Some(text) => @json.parse(text) catch { _ => return }
     None => return
@@ -116,51 +128,84 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
     conn.close()
     return
   }
-  let request_line = conn.read_until("\n") catch { _ => return }
+  let request_line = serve_read_line(conn, SERVE_HANDSHAKE_TIMEOUT_MS)
   let request = match request_line {
     Some(text) => @json.parse(text) catch { _ => return }
     None => return
   }
-  let shared = share_root()
+  match share_root() {
+    Some(root) => serve_shared(conn, root, request)
+    None => serve_box(conn, request)
+  }
+  conn.close()
+}
+
+///|
+/// One line from the peer, or `None` when it closed or stayed quiet for longer
+/// than `millis`. Without the timeout a client that connects and says nothing
+/// would keep a daemon task alive forever.
+async fn serve_read_line(conn : @socket.Tcp, millis : Int32) -> String? {
+  @async.with_timeout(millis, async fn() { conn.read_until("\n") }) catch {
+    _ => None
+  }
+}
+
+///|
+/// A share daemon answers requests for as long as the client keeps sending
+/// them. `cmd` is a stream and ends the connection; every other request ends
+/// with `{"exit":0}` or `{"error":…}`, so the next request can follow.
+async fn serve_shared(
+  conn : @socket.Tcp,
+  root : String,
+  first : @json.Json,
+) -> Unit {
+  let mut request = first
+  let looping = true
+  while looping {
+    let fields = match request {
+      @json.Json::Object(fields) => fields
+      _ => return
+    }
+    let op = share_field(fields, "op")
+    if op.length() == 0 {
+      // A share daemon is a file service, not a box control plane: one token
+      // must not be able to do both.
+      share_fail(
+        conn, "this daemon serves only \\{root}; use `serbox share ls|cat|get|put` or `serbox bash`",
+      )
+      return
+    }
+    let ok = share_serve_request(conn, root, op, fields)
+    // `cmd` streams until its command ends, so it owns the connection; a
+    // failed request ends it too, since the client stops on the first error.
+    if op == "cmd" || ok == false {
+      return
+    }
+    request = match serve_read_line(conn, SERVE_IDLE_TIMEOUT_MS) {
+      Some(text) => @json.parse(text) catch { _ => return }
+      None => return
+    }
+  }
+}
+
+///|
+/// The box path: one command per connection, as before.
+async fn serve_box(conn : @socket.Tcp, request : @json.Json) -> Unit {
   match request {
     @json.Json::Object(fields) => {
       let op = share_field(fields, "op")
       if op == "ping" {
         // Every daemon answers ping, so a client can check the token before it
         // knows whether this is a share daemon at all.
-        match shared {
-          Some(root) => share_serve_request(conn, root, op, fields)
-          None => {
-            share_ping(conn, "")
-            share_ok(conn)
-          }
-        }
-        conn.close()
+        share_ping(conn, "")
+        share_ok(conn)
         return
       }
       if op.length() > 0 {
-        match shared {
-          Some(root) => share_serve_request(conn, root, op, fields)
-          None =>
-            share_fail(
-              conn, "this daemon serves no shared directory; start it with `serbox serve --share DIR`",
-            )
-        }
-        conn.close()
+        share_fail(
+          conn, "this daemon serves no shared directory; start it with `serbox serve --share DIR`",
+        )
         return
-      }
-      match shared {
-        Some(root) => {
-          // A share daemon is a file service, not a box control plane: one
-          // token must not be able to do both.
-          share_fail(
-            conn,
-            "this daemon serves only \{root}; use `serbox share ls|cat|get|put` or `serbox bash`",
-          )
-          conn.close()
-          return
-        }
-        None => ()
       }
     }
     _ => ()
@@ -193,7 +238,6 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
     ) catch {
       _ => ()
     }
-    conn.close()
     return
   }
 
@@ -206,7 +250,6 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
   // The daemon never changes directory, so its own cwd is the one a child
   // would have inherited anyway.
   serve_spawn(conn, exe, argv, @env.current_dir().unwrap_or("/"), wants_stdin)
-  conn.close()
 }
 
 ///|

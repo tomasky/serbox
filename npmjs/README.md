@@ -307,8 +307,9 @@ serbox -H files bash -- 'du -sh /srv/data'   # a command on the server
 ```
 
 Paths are relative to the shared directory, `..` and symlinks cannot leave it,
-and `get`/`put` copy one file while `push`/`pull` walk directories (links are
-skipped). `bash` runs as the daemon's user, starting in the shared directory:
+and `get`/`put` copy one file while `push`/`pull` walk directories over a single
+connection (links are skipped, and a daemon drops connections that go quiet for
+10 s before the first request or 60 s in the middle of a transfer). `bash` runs as the daemon's user, starting in the shared directory:
 one argument is a shell line, several are an exact argv, none is a shell read
 from stdin.
 

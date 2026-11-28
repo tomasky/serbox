@@ -331,7 +331,7 @@ async fn share_dispatch(
       let mut corrupt = false
       let receiving = true
       while receiving {
-        let reply_line = conn.read_until("\n") catch { _ => None }
+        let reply_line = serve_read_line(conn, SERVE_IDLE_TIMEOUT_MS)
         let frame = match reply_line {
           None => break
           Some(text) => @json.parse(text) catch { _ => break }
@@ -453,7 +453,7 @@ async fn share_serve_request(
   root : String,
   op : String,
   fields : Map[String, @json.Json],
-) -> Unit {
+) -> Bool {
   if op == "cmd" {
     // A command reports its own exit status, so it ends the request itself
     // instead of taking the `{"exit":0}` a file request gets.
@@ -461,17 +461,26 @@ async fn share_serve_request(
       _ => Some("the command failed")
     }
     match failure {
-      Some(message) => share_fail(conn, message)
+      Some(message) => {
+        share_fail(conn, message)
+        return false
+      }
       None => ()
     }
-    return
+    return true
   }
   let failure = share_dispatch(conn, root, op, fields) catch {
     _ => Some("the share request failed")
   }
   match failure {
-    Some(message) => share_fail(conn, message)
-    None => share_ok(conn)
+    Some(message) => {
+      share_fail(conn, message)
+      false
+    }
+    None => {
+      share_ok(conn)
+      true
+    }
   }
 }
 
@@ -640,7 +649,7 @@ async fn share_host(what : String) -> HostRecord raise CliError {
 
 ///|
 /// Reach a host's daemon and authenticate. The caller owns the socket.
-async fn share_connect(host : HostRecord) -> @socket.Tcp raise CliError {
+async fn share_connect(host : HostRecord) -> @socket.Tcp {
   ensure_tunnel(host) catch {
     CliError::Failed(_, message) => raise CliError::Failed(1, message)
     _ => raise CliError::Failed(1, "cannot reach the daemon for '\{host.name}'")
@@ -674,8 +683,22 @@ async fn share_open(
   host : HostRecord,
   op : String,
   path : String,
-) -> @socket.Tcp raise CliError {
+) -> @socket.Tcp {
   let conn = share_connect(host)
+  share_send_request(conn, op, path, host.name)
+  conn
+}
+
+///|
+/// Send one request on a connection that is already authenticated. A share
+/// daemon answers with `{"exit":0}` or `{"error":…}` and then waits for the
+/// next request, so one connection can carry a whole tree.
+async fn share_send_request(
+  conn : @socket.Tcp,
+  op : String,
+  path : String,
+  host : String,
+) -> Unit {
   let request = @json.Json::object(
     Map([("op", @json.Json::string(op)), ("path", @json.Json::string(path))]),
   )
@@ -683,10 +706,9 @@ async fn share_open(
     _ =>
       raise CliError::Failed(
         1,
-        "the daemon for '\{host.name}' closed the connection",
+        "the daemon for '\{host}' closed the connection",
       )
   }
-  conn
 }
 
 ///|
@@ -807,7 +829,9 @@ async fn share_get(host : HostRecord, remote : String, into : String?) -> Unit {
   if host_path_is_dir(target) {
     target = path_join(target, path_basename(remote))
   }
-  share_fetch(host, remote, target)
+  let conn = share_connect(host)
+  share_fetch_on(conn, remote, target, host.name)
+  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -835,7 +859,9 @@ async fn share_put(
   if target.clamped_view().has_suffix("/") {
     target = path_join(target, path_basename(source))
   }
-  share_store(host, source, target)
+  let conn = share_connect(host)
+  share_store_on(conn, source, target, host.name)
+  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -853,10 +879,11 @@ async fn share_put(
 /// Download `remote` into the file `target`. The bytes land in a temporary
 /// name beside it and are renamed at the end, so a failed transfer never
 /// truncates a file that is already there.
-async fn share_fetch(
-  host : HostRecord,
+async fn share_fetch_on(
+  conn : @socket.Tcp,
   remote : String,
   target : String,
+  host : String,
 ) -> Unit {
   let parent = path_dirname(target)
   if parent.length() > 0 {
@@ -871,17 +898,13 @@ async fn share_fetch(
   // Connect before the temporary file exists, so a dead tunnel cannot leave
   // one behind. The name is hidden, so a transfer killed outright leaves
   // clutter that does not show up next to the user's files.
-  let conn = share_open(host, "read", remote)
+  share_send_request(conn, "read", remote, host)
   let temp = path_join(parent, ".\{path_basename(target)}.serbox-\{stamp}")
   let file = @fs.create(temp) catch {
-    _ => {
-      conn.close()
-      raise CliError::Failed(1, "cannot write '\{target}'")
-    }
+    _ => raise CliError::Failed(1, "cannot write '\{target}'")
   }
   let result = share_read(conn, ShareSink::LocalFile(file))
   file.close()
-  conn.close()
   if result.message.length() > 0 || result.code != 0 {
     @fs.remove(temp, allow_missing=true) catch {
       _ => ()
@@ -896,10 +919,11 @@ async fn share_fetch(
 
 ///|
 /// Upload one file, printing nothing.
-async fn share_store(
-  host : HostRecord,
+async fn share_store_on(
+  conn : @socket.Tcp,
   source : String,
   target : String,
+  host : String,
 ) -> Unit {
   // Opening a directory succeeds on Linux and reads answer nothing, which would
   // upload an empty file and call it a success.
@@ -915,15 +939,13 @@ async fn share_store(
   let file = @fs.open(source, mode=@fs.Mode::ReadOnly) catch {
     _ => raise CliError::Failed(4, "no such file: '\{source}'")
   }
-  let conn = share_open(host, "write", target)
+  share_send_request(conn, "write", target, host)
   let sent = share_send_file(conn, file)
   file.close()
   if !sent {
     raise CliError::Failed(1, "could not read '\{source}' to the end")
   }
-  let result = share_read(conn, ShareSink::Discard)
-  conn.close()
-  share_checked(result)
+  share_checked(share_read(conn, ShareSink::Discard))
 }
 
 ///|
@@ -958,43 +980,47 @@ async fn share_info(host : HostRecord) -> Unit {
 pub async fn cmd_share(args : Args) -> Unit {
   let sub = args.arg(0, "share command (ls|cat|get|put|push|pull|info)")
   let host = share_host("share")
+  // `--` hands the rest over verbatim, so a path may start with `-`.
+  let paths : Array[String] = []
+  for i in 1..<args.positional.length() {
+    paths.push(args.positional[i])
+  }
+  for arg in args.rest {
+    paths.push(arg)
+  }
   match sub {
     "info" => share_info(host)
     "ls" | "list" => {
-      let path = match args.arg_opt(1) {
-        Some(path) => path
-        None => "/"
-      }
+      let path = if paths.length() > 0 { paths[0] } else { "/" }
       share_ls(host, path)
     }
-    "cat" => share_cat(host, args.arg(1, "path"))
+    "cat" => share_cat(host, share_path(paths, 0, "path"))
     "get" => {
-      let remote = args.arg(1, "remote path")
-      share_get(host, remote, args.arg_opt(2))
+      let remote = share_path(paths, 0, "remote path")
+      let into = if paths.length() > 1 { Some(paths[1]) } else { None }
+      share_get(host, remote, into)
     }
     "put" => {
-      let source = args.arg(1, "local path")
-      share_put(host, source, args.arg_opt(2))
+      let source = share_path(paths, 0, "local path")
+      let remote = if paths.length() > 1 { Some(paths[1]) } else { None }
+      share_put(host, source, remote)
     }
     "push" => {
-      if args.positional.length() < 3 {
+      if paths.length() < 2 {
         raise usage_error(
           "push needs a source and a destination: `serbox share push LOCAL... REMOTE`",
         )
       }
-      let remote = args.positional[args.positional.length() - 1]
+      let remote = paths[paths.length() - 1]
       let sources : Array[String] = []
-      for i in 1..<(args.positional.length() - 1) {
-        sources.push(args.positional[i])
+      for i in 0..<(paths.length() - 1) {
+        sources.push(paths[i])
       }
       share_push(host, sources, remote)
     }
     "pull" => {
-      let remote = args.arg(1, "remote path")
-      let at = match args.arg_opt(2) {
-        Some(path) => path
-        None => path_basename(remote)
-      }
+      let remote = share_path(paths, 0, "remote path")
+      let at = if paths.length() > 1 { paths[1] } else { path_basename(remote) }
       share_pull(host, remote, at)
     }
     other =>
@@ -1002,6 +1028,19 @@ pub async fn cmd_share(args : Args) -> Unit {
         "unknown share command '\{other}' (ls|cat|get|put|push|pull|info)",
       )
   }
+}
+
+///|
+/// Positional argument `index`, or a usage error naming what is missing.
+fn share_path(
+  paths : Array[String],
+  index : Int32,
+  what : String,
+) -> String raise {
+  if index >= paths.length() {
+    raise usage_error("missing \{what}")
+  }
+  paths[index]
 }
 
 ///|
@@ -1159,11 +1198,14 @@ pub async fn cmd_bash(args : Args) -> Unit {
 
 ///|
 /// What a path is, according to the daemon: `"file"`, `"dir"`, `"link"`, or
-/// `""` when it is not there.
-async fn share_stat(host : HostRecord, path : String) -> String {
-  let conn = share_open(host, "stat", path)
+/// `"other"` when it is not there.
+async fn share_stat_on(
+  conn : @socket.Tcp,
+  path : String,
+  host : String,
+) -> String {
+  share_send_request(conn, "stat", path, host)
   let result = share_read(conn, ShareSink::Discard)
-  conn.close()
   share_checked(result)
   match result.value {
     Some(@json.Json::Object(fields)) => share_field(fields, "kind")
@@ -1173,13 +1215,13 @@ async fn share_stat(host : HostRecord, path : String) -> String {
 
 ///|
 /// One directory's entries as `(name, kind)` pairs, in name order.
-async fn share_entries(
-  host : HostRecord,
+async fn share_entries_on(
+  conn : @socket.Tcp,
   path : String,
+  host : String,
 ) -> Array[(String, String)] {
-  let conn = share_open(host, "list", path)
+  share_send_request(conn, "list", path, host)
   let result = share_read(conn, ShareSink::Discard)
-  conn.close()
   share_checked(result)
   let entries : Array[(String, String)] = []
   let frame = match result.value {
@@ -1208,11 +1250,13 @@ async fn share_entries(
 
 ///|
 /// Create a directory inside the shared directory, parents included.
-async fn share_mkdir(host : HostRecord, path : String) -> Unit {
-  let conn = share_open(host, "mkdir", path)
-  let result = share_read(conn, ShareSink::Discard)
-  conn.close()
-  share_checked(result)
+async fn share_mkdir_on(
+  conn : @socket.Tcp,
+  path : String,
+  host : String,
+) -> Unit {
+  share_send_request(conn, "mkdir", path, host)
+  share_checked(share_read(conn, ShareSink::Discard))
 }
 
 ///|
@@ -1267,9 +1311,10 @@ priv struct ShareCounts {
 ///|
 /// Copy a local file or directory tree into the shared directory.
 async fn share_upload(
-  host : HostRecord,
+  conn : @socket.Tcp,
   from : String,
   remote : String,
+  host : String,
 ) -> ShareCounts {
   let counts : ShareCounts = { files: 0, dirs: 0, }
   let kind = @fs.kind(from, follow_symlink=true) catch {
@@ -1277,19 +1322,24 @@ async fn share_upload(
   }
   match kind {
     @fs.FileKind::Regular => {
-      share_store(host, from, remote)
+      share_store_on(conn, from, remote, host)
       counts.files = 1
     }
     @fs.FileKind::Directory => {
       let (files, dirs) = share_local_tree(from)
-      share_mkdir(host, remote)
+      share_mkdir_on(conn, remote, host)
       counts.dirs = 1
       for dir in dirs {
-        share_mkdir(host, path_join(remote, dir))
+        share_mkdir_on(conn, path_join(remote, dir), host)
         counts.dirs = counts.dirs + 1
       }
       for file in files {
-        share_store(host, path_join(from, file), path_join(remote, file))
+        share_store_on(
+          conn,
+          path_join(from, file),
+          path_join(remote, file),
+          host,
+        )
         counts.files = counts.files + 1
       }
     }
@@ -1301,14 +1351,15 @@ async fn share_upload(
 ///|
 /// Copy a remote file or directory tree into `at`.
 async fn share_download(
-  host : HostRecord,
+  conn : @socket.Tcp,
   remote : String,
   at : String,
+  host : String,
 ) -> ShareCounts {
   let counts : ShareCounts = { files: 0, dirs: 0, }
-  let kind = share_stat(host, remote)
+  let kind = share_stat_on(conn, remote, host)
   if kind == "file" {
-    share_fetch(host, remote, at)
+    share_fetch_on(conn, remote, at, host)
     counts.files = 1
     return counts
   }
@@ -1325,7 +1376,7 @@ async fn share_download(
   while i < queue.length() {
     let (rem, dir_at) = queue[i]
     i = i + 1
-    let entries = share_entries(host, rem)
+    let entries = share_entries_on(conn, rem, host)
     for entry in entries {
       let (name, entry_kind) = entry
       let child_at = path_join(dir_at, name)
@@ -1336,7 +1387,7 @@ async fn share_download(
         counts.dirs = counts.dirs + 1
         queue.push((path_join(rem, name), child_at))
       } else if entry_kind == "file" {
-        share_fetch(host, path_join(rem, name), child_at)
+        share_fetch_on(conn, path_join(rem, name), child_at, host)
         counts.files = counts.files + 1
       }
     }
@@ -1345,34 +1396,37 @@ async fn share_download(
 }
 
 ///|
-/// `serbox share push LOCAL... REMOTE`: upload files and directory trees.
+/// `serbox share push LOCAL... REMOTE`: upload files and directory trees over
+/// one connection.
 async fn share_push(
   host : HostRecord,
   sources : Array[String],
   remote : String,
 ) -> Unit {
+  let conn = share_connect(host)
   let counts : ShareCounts = { files: 0, dirs: 0, }
   let mut into = remote
   if sources.length() == 1 {
     // `push ./dist /logs` with `/logs` already there means "into /logs", the
     // way `cp` and `scp` read it.
-    into = match share_stat(host, remote) {
+    into = match share_stat_on(conn, remote, host.name) {
       "dir" => path_join(remote, path_basename(sources[0]))
       _ => remote
     }
-    let done = share_upload(host, sources[0], into)
+    let done = share_upload(conn, sources[0], into, host.name)
     counts.files = done.files
     counts.dirs = done.dirs
   } else {
-    share_mkdir(host, remote)
+    share_mkdir_on(conn, remote, host.name)
     counts.dirs = 1
     for source in sources {
       let target = path_join(remote, path_basename(source))
-      let done = share_upload(host, source, target)
+      let done = share_upload(conn, source, target, host.name)
       counts.files = counts.files + done.files
       counts.dirs = counts.dirs + done.dirs
     }
   }
+  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -1391,7 +1445,8 @@ async fn share_push(
 }
 
 ///|
-/// `serbox share pull REMOTE [LOCAL]`: download a file or directory tree.
+/// `serbox share pull REMOTE [LOCAL]`: download a file or directory tree over
+/// one connection.
 async fn share_pull(host : HostRecord, remote : String, at : String) -> Unit {
   // An existing directory is somewhere to put the download, as with `get`.
   let at = if host_path_is_dir(at) {
@@ -1399,7 +1454,9 @@ async fn share_pull(host : HostRecord, remote : String, at : String) -> Unit {
   } else {
     at
   }
-  let counts = share_download(host, remote, at)
+  let conn = share_connect(host)
+  let counts = share_download(conn, remote, at, host.name)
+  conn.close()
   if json_only(
       @json.Json::object(
         Map([

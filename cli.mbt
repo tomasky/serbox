@@ -894,6 +894,7 @@ pub async fn print_command_help(command : String) -> Unit {
       "serbox share ls [PATH] | cat PATH | get REMOTE [LOCAL] | put LOCAL [REMOTE]\n" +
       "serbox share push LOCAL... REMOTE | pull REMOTE [LOCAL]\n" +
       "serbox share info\n" +
+      "Put `--` before paths that start with `-`.\n" +
       "Runs against -H HOST or the current host, using that daemon's token.\n" +
       "Paths are relative to the directory the server shares."
     "push" => "serbox push BOX LOCAL [REMOTE] [-p]"
