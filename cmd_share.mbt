@@ -744,12 +744,6 @@ async fn share_get(host : HostRecord, remote : String, into : String?) -> Unit {
   if host_path_is_dir(target) {
     target = path_join(target, path_basename(remote))
   }
-  let parent = path_dirname(target)
-  if parent.length() > 0 {
-    @fs.mkdir(parent, recursive=true, allow_exist=true) catch {
-      _ => raise CliError::Failed(1, "cannot create '\{parent}'")
-    }
-  }
   share_fetch(host, remote, target)
   if json_only(
       @json.Json::object(
@@ -812,9 +806,10 @@ async fn share_fetch(
     None => "part"
   }
   // Connect before the temporary file exists, so a dead tunnel cannot leave
-  // one behind.
+  // one behind. The name is hidden, so a transfer killed outright leaves
+  // clutter that does not show up next to the user's files.
   let conn = share_open(host, "read", remote)
-  let temp = "\{target}.serbox-\{stamp}"
+  let temp = path_join(parent, ".\{path_basename(target)}.serbox-\{stamp}")
   let file = @fs.create(temp) catch {
     _ => {
       conn.close()
@@ -947,6 +942,73 @@ pub fn bash_argv(command : Array[String]) -> Array[String] {
 }
 
 ///|
+/// The output of one `--json` command, collected instead of printed. MoonBit
+/// closures cannot assign a `mut` local, so the fields live in a struct.
+priv struct ShareCollected {
+  mut stdout : String
+  mut stderr : String
+}
+
+///|
+/// Read `out`/`err` frames until the command ends, keeping the output for the
+/// JSON answer instead of writing it through.
+async fn share_read_collected(
+  conn : @socket.Tcp,
+  code : ExitBox,
+  into : ShareCollected,
+) -> Unit {
+  let out = StringBuilder()
+  let err = StringBuilder()
+  let reading = true
+  while reading {
+    let line = conn.read_until("\n") catch { _ => break }
+    let text = match line {
+      None => break
+      Some(text) => text
+    }
+    let frame = @json.parse(text) catch { _ => break }
+    match frame {
+      @json.Json::Object(fields) => {
+        match fields.get("out") {
+          Some(@json.Json::String(hex)) =>
+            match hex_decode(hex) {
+              Some(bytes) => out.write_string(@utf8.decode_lossy(bytes))
+              None => ()
+            }
+          _ => ()
+        }
+        match fields.get("err") {
+          Some(@json.Json::String(hex)) =>
+            match hex_decode(hex) {
+              Some(bytes) => err.write_string(@utf8.decode_lossy(bytes))
+              None => ()
+            }
+          _ => ()
+        }
+        match fields.get("exit") {
+          Some(@json.Json::Number(value, ..)) => {
+            code.code = value.to_int()
+            break
+          }
+          _ => ()
+        }
+        match fields.get("error") {
+          Some(@json.Json::String(message)) => {
+            code.message = "remote error: \{message}"
+            code.code = 1
+            break
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  into.stdout = out.to_string()
+  into.stderr = err.to_string()
+}
+
+///|
 /// `serbox bash [--cwd DIR] [--stdin] [--] CMD...`: run a command on the host
 /// that serves a shared directory, starting in that directory. The command runs
 /// as the daemon's user, so this is a shell on the server, not a sandbox.
@@ -981,8 +1043,10 @@ pub async fn cmd_bash(args : Args) -> Unit {
       raise CliError::Failed(
         1, "the daemon for '\\{host.name}' closed the connection",
       )
-  }
+  } // `--json` collects the output instead of streaming it, the way `exec` does.
+  let wants_json = json_requested() && command.length() > 0
   let code : ExitBox = { code: 1, message: "", }
+  let collected : ShareCollected = { stdout: "", stderr: "", }
   @async.with_task_group(async fn(group) {
     if wants_stdin {
       group.spawn_bg(async fn() { pump_stdin_to_remote(conn) })
@@ -992,11 +1056,26 @@ pub async fn cmd_bash(args : Args) -> Unit {
         _ => ()
       }
     }
-    read_remote_frames(conn, code)
+    if wants_json {
+      share_read_collected(conn, code, collected)
+    } else {
+      read_remote_frames(conn, code)
+    }
   })
   conn.close()
   if code.message.length() > 0 {
     raise CliError::Failed(1, code.message)
+  }
+  if wants_json {
+    let _ = json_only(
+      @json.Json::object(
+        Map([
+          ("stdout", @json.Json::string(collected.stdout)),
+          ("stderr", @json.Json::string(collected.stderr)),
+          ("exitCode", @json.Json::number(code.code.to_double())),
+        ]),
+      ),
+    )
   }
   serbox_exit(code.code)
 }

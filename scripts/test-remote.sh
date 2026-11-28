@@ -167,6 +167,8 @@ set -e
 [ "$bash_code" = 3 ] || fail "bash lost the exit code (got $bash_code)"
 [ "$(printf 'piped\n' | "$bin" -H files bash --stdin -- 'cat')" = "piped" ] ||
   fail "bash --stdin"
+"$bin" -H files --json bash -- 'echo json-ok' |
+  grep -q '"stdout":"json-ok' || fail "bash --json"
 
 mkdir -p "$client/tree/empty"
 printf 'leaf\n' > "$client/tree/leaf.txt"

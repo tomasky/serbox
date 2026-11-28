@@ -886,9 +886,10 @@ pub async fn print_command_help(command : String) -> Unit {
       "--share serves DIR (share ls|cat|get|put|push|pull) and runs\n" +
       "`serbox bash` commands at DIR; box commands are refused while it is set."
     "bash" =>
-      "serbox bash [-H HOST] [--cwd DIR] [--stdin] [--] CMD...\n" +
+      "serbox bash [-H HOST] [--cwd DIR] [--stdin] [--json] [--] CMD...\n" +
       "           with no CMD: an interactive bash, read from stdin\n" +
-      "Runs on the host that serves a shared directory, starting in it"
+      "Runs on the host that serves a shared directory, starting in it\n" +
+      "--json answers {stdout, stderr, exitCode} once the command ends."
     "share" =>
       "serbox share ls [PATH] | cat PATH | get REMOTE [LOCAL] | put LOCAL [REMOTE]\n" +
       "serbox share push LOCAL... REMOTE | pull REMOTE [LOCAL]\n" +

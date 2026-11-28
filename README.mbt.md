@@ -212,9 +212,11 @@ serbox -H files bash --cwd logs -- 'du -sh .'         # start in /srv/data/logs
 serbox -H files bash --stdin -- 'tee -a notes.txt'    # forward stdin
 ```
 
-There is no terminal behind it, so full-screen tools (`vim`, `top`) need
-`serbox ssh` into a box. The command can go anywhere the daemon's user can, so
-treat the token like a login on that account.
+`--json` collects the output instead of streaming it and answers
+`{"stdout","stderr","exitCode"}`, so a script can read it without losing the
+reason a command failed. There is no terminal behind `bash`, so full-screen
+tools (`vim`, `top`) need `serbox ssh` into a box. The command can go anywhere
+the daemon's user can, so treat the token like a login on that account.
 
 ## Commands
 
