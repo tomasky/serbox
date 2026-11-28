@@ -170,6 +170,10 @@ set +e
 bash_signal=$?
 set -e
 [ "$bash_signal" = 137 ] || fail "bash reported $bash_signal for SIGKILL, not 137"
+# Stdin that never closes must not outlive the command.
+if ! timeout 5 "$bin" -H files bash --stdin -- 'exit 0' < <(sleep 10) >/dev/null 2>&1; then
+  fail "bash --stdin waited for a stdin the command no longer reads"
+fi
 [ "$(printf 'piped\n' | "$bin" -H files bash --stdin -- 'cat')" = "piped" ] ||
   fail "bash --stdin"
 "$bin" -H files --json bash -- 'echo json-ok' |

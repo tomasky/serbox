@@ -1157,15 +1157,17 @@ pub async fn cmd_bash(args : Args) -> Unit {
   conn.write(@json.Json::object(fields).stringify() + "\n") catch {
     _ =>
       raise CliError::Failed(
-        1, "the daemon for '\\{host.name}' closed the connection",
+        1,
+        "the daemon for '\{host.name}' closed the connection",
       )
   } // `--json` collects the output instead of streaming it, the way `exec` does.
   let wants_json = json_requested() && command.length() > 0
   let code : ExitBox = { code: 1, message: "", }
   let collected : ShareCollected = { stdout: "", stderr: "", }
+  let pump : StdinPump = { done: false, }
   @async.with_task_group(async fn(group) {
     if wants_stdin {
-      group.spawn_bg(async fn() { pump_stdin_to_remote(conn) })
+      group.spawn_bg(async fn() { pump_stdin_to_remote(conn, pump) })
     } else {
       // The command should never wait for input it will not get.
       conn.write("{\"eof\":true}\n") catch {
@@ -1177,6 +1179,7 @@ pub async fn cmd_bash(args : Args) -> Unit {
     } else {
       read_remote_frames(conn, code)
     }
+    pump.done = true
   })
   conn.close()
   if code.message.length() > 0 {

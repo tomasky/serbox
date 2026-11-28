@@ -171,7 +171,8 @@ async fn serve_shared(
       // A share daemon is a file service, not a box control plane: one token
       // must not be able to do both.
       share_fail(
-        conn, "this daemon serves only \\{root}; use `serbox share ls|cat|get|put` or `serbox bash`",
+        conn,
+        "this daemon serves only \{root}; use `serbox share ls|cat|get|put` or `serbox bash`",
       )
       return
     }
@@ -292,13 +293,22 @@ async fn serve_spawn(
       out_w.close()
       err_w.close()
     })
-    group.spawn_bg(async fn() {
+    let out_task = group.spawn(async fn() {
       pump_child_to_client(conn, out_r, "out", write_lock)
     })
-    group.spawn_bg(async fn() {
+    let err_task = group.spawn(async fn() {
       pump_child_to_client(conn, err_r, "err", write_lock)
     })
-    pump_client_to_child(conn, child_in_w, wants_stdin)
+    // The command exiting is what ends the request, so the stdin pump must not
+    // keep the group alive when the client still holds its own stdin open (a
+    // terminal, a pipe nobody closes).
+    group.spawn_bg(
+      async fn() { pump_client_to_child(conn, child_in_w, wants_stdin) },
+      no_wait=true,
+      allow_failure=true,
+    )
+    out_task.wait()
+    err_task.wait()
   })
   send_frame(
     conn,
@@ -1247,15 +1257,17 @@ async fn remote_exec(host : HostRecord, argv : Array[String]) -> Int32 {
     _ => raise CliError::Failed(1, "the remote daemon closed the connection")
   }
   let code : ExitBox = { code: 1, message: "", }
+  let pump : StdinPump = { done: false, }
   @async.with_task_group(async fn(group) {
     if wants_stdin {
-      group.spawn_bg(async fn() { pump_stdin_to_remote(conn) })
+      group.spawn_bg(async fn() { pump_stdin_to_remote(conn, pump) })
     } else {
       conn.write("{\"eof\":true}\n") catch {
         _ => ()
       }
     }
     read_remote_frames(conn, code)
+    pump.done = true
   })
   conn.close()
   if code.message.length() > 0 {
@@ -1315,12 +1327,18 @@ fn command_needs_stdin(argv : Array[String]) -> Bool {
 ///|
 /// Local stdin → `{"in"}` frames, then `{"eof"}`. A closed stdin is normal
 /// (scripts run without one), so it is not an error.
-async fn pump_stdin_to_remote(conn : @socket.Tcp) -> Unit {
-  while true {
-    let chunk = @stdio.stdin.read_some(max_len=8192) catch { _ => None }
+async fn pump_stdin_to_remote(conn : @socket.Tcp, pump : StdinPump) -> Unit {
+  while pump.done == false {
+    // A read on a terminal or on a pipe nobody closes never returns, so it is
+    // bounded: a quiet stdin just means the command is still running. Reading
+    // again after a timeout does not lose input.
+    let chunk = @async.with_timeout_opt(200, async fn() {
+      @stdio.stdin.read_some(max_len=8192)
+    })
     match chunk {
-      None => break
-      Some(bytes) =>
+      None => ()
+      Some(None) => break
+      Some(Some(bytes)) =>
         if bytes.length() > 0 {
           let frame = @json.Json::object(
             Map([("in", @json.Json::string(hex_encode(bytes)))]),
@@ -1334,6 +1352,14 @@ async fn pump_stdin_to_remote(conn : @socket.Tcp) -> Unit {
   conn.write("{\"eof\":true}\n") catch {
     _ => ()
   }
+}
+
+///|
+/// Set when the client has seen the end of the command, so the stdin pump stops
+/// waiting for input nobody will read. MoonBit closures cannot close over a
+/// `mut` local, but they can share a struct.
+priv struct StdinPump {
+  mut done : Bool
 }
 
 ///|
