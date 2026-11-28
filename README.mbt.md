@@ -152,15 +152,69 @@ serbox host add prod --address 127.0.0.1:7373 --token TOKEN
 ```
 
 `exec`, `ls`, `create`, snapshots, jobs, ports and the rest are served by the
-daemon; exit codes and `--json` come back unchanged. `push` and `pull` also
-work over ssh because they touch your local disk — those two commands need the
-host to have been added by ssh, not `--address`.
+daemon; exit codes and `--json` come back unchanged. The box `push` and `pull`
+also touch your local disk, so they need the host to have been added by ssh, not
+`--address` (`share push`/`pull` have no such requirement).
 
-Security: the daemon speaks plain HTTP on loopback by default and authenticates
-every request with a 32-hex-character token. Reach it through ssh (`host add`),
+Security: the daemon speaks newline-delimited JSON over plain TCP on loopback
+by default and authenticates every request with a 32-hex-character token. Reach it through ssh (`host add`),
 a private network, or a TLS terminator; never expose the port to the internet.
-Anyone with the token can run commands in your boxes.
+Anyone with the token can run commands in your boxes. A daemon started with
+`--share DIR` refuses box commands, but it is not a weaker credential: file
+access stays inside that directory, while `serbox bash` runs as the daemon's
+user.
 
+
+## A shared directory
+
+When the point of the server is one directory and not boxes, start the daemon
+with `--share`:
+
+```bash
+serbox serve --share /srv/data --ensure   # serve /srv/data, nothing else
+serbox serve --print-token                # the token to hand out
+```
+
+A daemon started with `--share DIR` answers file requests for `DIR`, runs
+`serbox bash` commands on the host, and refuses box commands. The client side is
+`serbox share` and `serbox bash`, using the same host, tunnel and token as the
+rest of the remote layer:
+
+```bash
+serbox host add files me@server --install     # or --address 127.0.0.1:7373 --token T
+serbox -H files share info                    # prove the token, show the directory
+serbox -H files share ls /logs
+serbox -H files share cat /logs/app.log
+serbox -H files share put ./app.log /logs/app.log
+serbox -H files share get /logs/app.log ./app.log
+serbox -H files share push ./dist /logs       # upload a tree
+serbox -H files share pull /logs/2024 ./old   # download a tree
+serbox -H files bash -- 'du -sh /srv/data'    # a command on the server
+```
+
+Paths are relative to the shared directory whether or not they start with `/`.
+`..` is rejected, and the deepest existing part of a path is resolved with
+`realpath`, so a symlink inside the share cannot be used to reach outside it.
+`get` and `put` move one file; `push` and `pull` walk directories (links are
+skipped, empty directories are kept), and `push LOCAL... REMOTE` uploads several
+sources into one directory. The root is remembered in `~/.serbox/share`, so
+`--restart`, `--ensure` and the detached daemon all pick it up, and
+`serbox serve --no-share` turns it off again.
+
+`serbox bash` runs as the user the daemon runs as, starting in the shared
+directory. One argument is a shell line, several are an exact argv, and no
+argument is an interactive shell read from stdin:
+
+```bash
+serbox -H files bash -- 'tail -n 5 app.log | sort'    # shell line
+serbox -H files bash -- ls -l /srv/data               # exact argv
+serbox -H files bash --cwd logs -- 'du -sh .'         # start in /srv/data/logs
+serbox -H files bash --stdin -- 'tee -a notes.txt'    # forward stdin
+```
+
+There is no terminal behind it, so full-screen tools (`vim`, `top`) need
+`serbox ssh` into a box. The command can go anywhere the daemon's user can, so
+treat the token like a login on that account.
 
 ## Commands
 
@@ -182,6 +236,7 @@ Anyone with the token can run commands in your boxes.
 | `templates`, `usage`, `doctor`, `completion`, `update` | host and shell help |
 | `skills list/install` | install the bundled agent skills |
 | `serve`, `host add/ls/use/current/rm` | run and use boxes on other servers |
+| `serve --share DIR`, `share ls/cat/get/put/push/pull`, `bash -- CMD` | serve and use one directory on a server |
 
 Global flags: `-H/--remote HOST`, `--json` (`-o json`), `--no-color`.
 
@@ -246,6 +301,7 @@ jobs/        background job metadata
 history/     per-box command history
 ports/       published port records
 secrets.json credentials (0600)
+share        the directory `serve --share` exposes
 ```
 
 Deleting that directory loses serbox's view of the boxes, not the containers;
@@ -287,7 +343,7 @@ Releases are cut from a tag:
 
 ```bash
 # bump the version in moon.mod, serbox.mbt and npmjs/package.json
-git tag v0.1.6 && git push origin v0.1.6
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 The release workflow builds both static Linux binaries, publishes a GitHub

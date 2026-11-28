@@ -309,3 +309,35 @@ test "built-in templates use fully qualified image references" {
   )
   assert_true(@serbox.template_image("nope") is None)
 }
+
+///|
+test "share_resolve keeps paths inside the shared directory" {
+  assert_eq(@serbox.share_resolve("/srv/data", "/"), Some("/srv/data"))
+  assert_eq(@serbox.share_resolve("/srv/data", ""), Some("/srv/data"))
+  assert_eq(
+    @serbox.share_resolve("/srv/data", "/logs/app.log"),
+    Some("/srv/data/logs/app.log"),
+  )
+  assert_eq(
+    @serbox.share_resolve("/srv/data", "logs/./app.log"),
+    Some("/srv/data/logs/app.log"),
+  )
+  assert_eq(@serbox.share_resolve("/srv/data", "a//b"), Some("/srv/data/a/b"))
+}
+
+///|
+test "share_resolve refuses to climb out" {
+  assert_eq(@serbox.share_resolve("/srv/data", ".."), None)
+  assert_eq(@serbox.share_resolve("/srv/data", "../etc/passwd"), None)
+  assert_eq(@serbox.share_resolve("/srv/data", "logs/../../etc"), None)
+  assert_eq(@serbox.share_resolve("/srv/data", "/.."), None)
+}
+
+///|
+test "bash_argv picks shell, argv or interactive" {
+  assert_eq(@serbox.bash_argv([]), ["bash", "-l"])
+  assert_eq(@serbox.bash_argv(["ls -l | wc -l"]), [
+    "bash", "-lc", "ls -l | wc -l",
+  ])
+  assert_eq(@serbox.bash_argv(["ls", "-l"]), ["ls", "-l"])
+}

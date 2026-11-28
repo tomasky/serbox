@@ -7,6 +7,12 @@
 /// the daemon spawns `serbox` with that argv and streams `{"out"}`/`{"err"}`
 /// frames back, ending with `{"exit":code}`. Nothing is parsed twice, so a
 /// remote command behaves exactly like the same command run locally.
+///
+/// A daemon started with `--share DIR` instead answers file requests
+/// (`{"op":"list|read|write|stat|mkdir|ping","path":…}`) for that one
+/// directory and `{"op":"cmd","argv":…}` to run a command there; box commands
+/// are refused, so the token never touches a box. See `cmd_share.mbt` for that
+/// half of the protocol.
 
 ///|
 pub const DEFAULT_SERVE_PORT : Int32 = 7373
@@ -68,12 +74,17 @@ async fn wait_for_port(port : Int32, checks : Int32) -> Bool {
 ///|
 /// JSON for `host add` and `serve --ensure`: where the daemon listens and the
 /// token to use.
-fn serve_info(port : Int32, token : String) -> @json.Json {
+async fn serve_info(port : Int32, token : String) -> @json.Json {
+  let share = match share_root() {
+    Some(root) => root
+    None => ""
+  }
   @json.Json::object(
     Map([
       ("port", @json.Json::number(port.to_double())),
       ("token", @json.Json::string(token)),
       ("version", @json.Json::string(serbox_version)),
+      ("share", @json.Json::string(share)),
     ]),
   )
 }
@@ -110,6 +121,50 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
     Some(text) => @json.parse(text) catch { _ => return }
     None => return
   }
+  let shared = share_root()
+  match request {
+    @json.Json::Object(fields) => {
+      let op = share_field(fields, "op")
+      if op == "ping" {
+        // Every daemon answers ping, so a client can check the token before it
+        // knows whether this is a share daemon at all.
+        match shared {
+          Some(root) => share_serve_request(conn, root, op, fields)
+          None => {
+            share_ping(conn, "")
+            share_ok(conn)
+          }
+        }
+        conn.close()
+        return
+      }
+      if op.length() > 0 {
+        match shared {
+          Some(root) => share_serve_request(conn, root, op, fields)
+          None =>
+            share_fail(
+              conn, "this daemon serves no shared directory; start it with `serbox serve --share DIR`",
+            )
+        }
+        conn.close()
+        return
+      }
+      match shared {
+        Some(root) => {
+          // A share daemon is a file service, not a box control plane: one
+          // token must not be able to do both.
+          share_fail(
+            conn,
+            "this daemon serves only \{root}; use `serbox share ls|cat|get|put` or `serbox bash`",
+          )
+          conn.close()
+          return
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
   let (argv, wants_stdin) = match request {
     @json.Json::Object(fields) => {
       let argv : Array[String] = []
@@ -142,27 +197,45 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
     return
   }
 
-  let (child_in, child_in_w) = @process.write_to_process() catch { _ => return }
-  let (out_r, out_w) = @process.read_from_process() catch { _ => return }
-  let (err_r, err_w) = @process.read_from_process() catch { _ => return }
-  let write_lock = @async.Mutex()
   // A daemon started before an upgrade runs a deleted file. The inode is still
   // executable through /proc/self/exe, so children keep working until the
   // daemon is restarted.
   let installed = self_exe()
   let installed_exists = @fs.exists(installed) catch { _ => false }
   let exe = if installed_exists { installed } else { "/proc/self/exe" }
+  // The daemon never changes directory, so its own cwd is the one a child
+  // would have inherited anyway.
+  serve_spawn(conn, exe, argv, @env.current_dir().unwrap_or("/"), wants_stdin)
+  conn.close()
+}
 
+///|
+/// Run `program` on this machine with the connection as its stdio, forwarding
+/// output as `{"out"}`/`{"err"}` frames and ending with `{"exit":code}`. The
+/// box path runs `serbox` through this; a share daemon's `cmd` request runs the
+/// user's own command at the shared directory.
+async fn serve_spawn(
+  conn : @socket.Tcp,
+  program : String,
+  args : Array[String],
+  cwd : String,
+  wants_stdin : Bool,
+) -> Unit {
+  let (child_in, child_in_w) = @process.write_to_process() catch { _ => return }
+  let (out_r, out_w) = @process.read_from_process() catch { _ => return }
+  let (err_r, err_w) = @process.read_from_process() catch { _ => return }
+  let write_lock = @async.Mutex()
   let exit_box : ExitBox = { code: 1, message: "", }
   @async.with_task_group(async fn(group) {
     group.spawn_bg(async fn() {
       let process = @process.spawn(
         group,
-        exe,
-        argv,
+        program,
+        args,
         stdin=child_in,
         stdout=out_w,
         stderr=err_w,
+        cwd~,
       ) catch {
         _ => {
           exit_box.code = 127
@@ -188,7 +261,6 @@ async fn serve_connection(conn : @socket.Tcp) -> Unit {
       Map([("exit", @json.Json::number(exit_box.code.to_double()))]),
     ),
   )
-  conn.close()
 }
 
 ///|
@@ -290,8 +362,9 @@ async fn serve_auth_probe(port : Int32, token : String) -> Bool {
   let conn = @socket.Tcp::connect(addr)
   let auth = @json.Json::object(Map([("token", @json.Json::string(token))]))
   conn.write(auth.stringify() + "\n")
-  conn.write("{\"argv\":[\"version\",\"--json\"],\"stdin\":false}\n")
-  conn.write("{\"eof\":true}\n")
+  // `ping` works on a share daemon and a box daemon alike, so one probe can
+  // verify the token and the protocol version of either.
+  conn.write("{\"op\":\"ping\"}\n")
   let mut ok = false
   while true {
     let line = conn.read_until("\n") catch { _ => break }
@@ -299,12 +372,14 @@ async fn serve_auth_probe(port : Int32, token : String) -> Bool {
       None => break
       Some(text) => text
     }
-    if text.contains("unauthorized") {
+    if text.contains("unauthorized") || text.contains("\"error\"") {
       ok = false
       break
     }
+    if text.contains("\"version\"") {
+      ok = true
+    }
     if text.contains("\"exit\"") {
-      ok = !text.contains("unauthorized")
       break
     }
   }
@@ -347,7 +422,21 @@ pub async fn serve_loop(bind : String, port : Int32) -> Unit {
 }
 
 ///|
-/// `serbox serve [--port N] [--bind ADDR] [--ensure] [--daemon] [--print-token]`
+/// The share suffix of the daemon's status lines, empty when it serves boxes.
+async fn serve_share_note() -> String {
+  match share_root() {
+    Some(root) => " sharing \{root}"
+    None => ""
+  }
+}
+
+///|
+/// `serbox serve [--port N] [--bind ADDR] [--share DIR] [--ensure] [--daemon]`
+/// `[--print-token]`
+///
+/// `--share DIR` is remembered in `~/.serbox/share`: the detached daemon, a
+/// later `--restart` and `--ensure` all read it from there, so the flag is
+/// given once and not on every start.
 pub async fn cmd_serve(args : Args) -> Unit {
   let port = match args.value("port") {
     Some(text) => {
@@ -364,6 +453,47 @@ pub async fn cmd_serve(args : Args) -> Unit {
   let bind = match args.value("bind") {
     Some(text) => text
     None => "127.0.0.1"
+  }
+  let mut share_changed = false
+  match args.value("share") {
+    Some(dir) => {
+      let text = dir.trim().to_owned()
+      if text.length() == 0 {
+        raise usage_error("--share needs a directory")
+      }
+      let real = @fs.realpath(text) catch {
+        _ => raise CliError::Failed(4, "no such directory '\{text}'")
+      }
+      let kind = @fs.kind(real) catch { _ => @fs.FileKind::Unknown }
+      let is_dir = match kind {
+        @fs.FileKind::Directory => true
+        _ => false
+      }
+      if !is_dir {
+        raise CliError::Failed(4, "'\{text}' is not a directory")
+      }
+      let current = match read_text(share_root_path()) {
+        Some(text) => text.trim().to_owned()
+        None => ""
+      }
+      if current != real {
+        share_changed = true
+      }
+      ensure_dir(serbox_home()) catch {
+        _ => ()
+      }
+      write_text(share_root_path(), real)
+    }
+    None => ()
+  }
+  if args.flag("no-share") {
+    let existed = @fs.exists(share_root_path()) catch { _ => false }
+    if existed {
+      share_changed = true
+    }
+    @fs.remove(share_root_path(), allow_missing=true) catch {
+      _ => ()
+    }
   }
   if args.flag("rotate-token") {
     let bytes = match @env.rand(16) {
@@ -384,7 +514,13 @@ pub async fn cmd_serve(args : Args) -> Unit {
     line(token)
     return
   }
-  if args.flag("restart") {
+  // A new share root only reaches a running daemon through a restart, and a
+  // `--share` that is silently ignored would be worse than a short blip.
+  let mut restart = args.flag("restart")
+  if share_changed && !restart && (local_port_open(port) catch { _ => false }) {
+    restart = true
+  }
+  if restart {
     let mut pid = read_serve_pid(port)
     if pid <= 0 && local_port_open(port) {
       pid = find_daemon_pid(port)
@@ -433,7 +569,7 @@ pub async fn cmd_serve(args : Args) -> Unit {
     if json_only(serve_info(port, token)) {
       return
     }
-    line("restarted the serbox daemon on \{bind}:\{port}")
+    line("restarted the serbox daemon on \{bind}:\{port}\{serve_share_note()}")
     return
   }
   if args.flag("ensure") {
@@ -464,7 +600,7 @@ pub async fn cmd_serve(args : Args) -> Unit {
     if json_only(serve_info(port, token)) {
       return
     }
-    line("serving on \{bind}:\{port}")
+    line("serving on \{bind}:\{port}\{serve_share_note()}")
     return
   }
   if args.flag("daemon") {
@@ -472,7 +608,9 @@ pub async fn cmd_serve(args : Args) -> Unit {
     serve_loop(bind, port)
     return
   }
-  line("serbox daemon on \{bind}:\{port} (token in \{serve_token_path()})")
+  line(
+    "serbox daemon on \{bind}:\{port}\{serve_share_note()} (token in \{serve_token_path()})",
+  )
   serve_loop(bind, port)
 }
 
@@ -1486,7 +1624,9 @@ pub async fn cmd_host_add(args : Args) -> Unit {
   } else {
     line("host \{name} added (existing daemon at \{addr})")
   }
-  line("next: serbox -H \{name} ls")
+  line(
+    "next: serbox -H \{name} ls, or `serbox -H \{name} share info` for a shared directory",
+  )
 }
 
 ///|

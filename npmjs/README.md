@@ -156,6 +156,7 @@ Rootful Podman with its default bridge network behaves closest to Docker.
 | `doctor`, `completion bash\|zsh\|fish`, `update` | host and shell help |
 | `skills list`, `skills install` | install bundled agent skills |
 | `serve`, `host add\|ls\|use\|current\|rm` | run and use boxes on another server |
+| `serve --share DIR`, `share ls\|cat\|get\|put\|push\|pull`, `bash -- CMD` | serve and use one directory on a server |
 | `version`, `help [COMMAND]` | version and help |
 
 Global flags: `-H/--remote HOST`, `--json` (`-o json`), `--no-color`.
@@ -290,10 +291,33 @@ serbox host add prod --address 127.0.0.1:7373 --token TOKEN
 exit codes and `--json` come back unchanged. `push` and `pull` also touch your
 local disk, so they need a host added by ssh (not `--address`).
 
-Security: the daemon speaks plain HTTP on loopback by default and authenticates
-every request with a 32-hex-character token. Reach it through ssh, a private
-network, or a TLS terminator; **never expose the port to the internet**. Anyone
-with the token can run commands in your boxes.
+For one directory instead of boxes, start the daemon with `--share DIR`. It then
+answers file requests for that directory, runs `serbox bash` commands, and
+refuses box commands:
+
+```bash
+serbox serve --share /srv/data --ensure
+serbox host add files me@server --install
+serbox -H files share ls /logs
+serbox -H files share put ./app.log /logs/app.log
+serbox -H files share get /logs/app.log ./app.log
+serbox -H files share push ./dist /logs      # upload a tree
+serbox -H files share pull /logs/2024 ./old  # download a tree
+serbox -H files bash -- 'du -sh /srv/data'   # a command on the server
+```
+
+Paths are relative to the shared directory, `..` and symlinks cannot leave it,
+and `get`/`put` copy one file while `push`/`pull` walk directories (links are
+skipped). `bash` runs as the daemon's user, starting in the shared directory:
+one argument is a shell line, several are an exact argv, none is a shell read
+from stdin.
+
+Security: the daemon speaks newline-delimited JSON over plain TCP on loopback by
+default and authenticates every request with a 32-hex-character token. Reach it
+through ssh, a private network, or a TLS terminator; **never expose the port to
+the internet**. Anyone with the token can run commands in your boxes, except on
+a daemon started with `--share DIR`: file access stays inside that directory,
+but `serbox bash` still runs as the daemon's user.
 
 ## State and environment
 

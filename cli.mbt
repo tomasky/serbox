@@ -22,6 +22,17 @@ pub fn usage_error(message : String) -> CliError {
 }
 
 ///|
+/// The host `-H`/`--remote` named, after falling back to the default host.
+/// Client-side commands (`share`) need it without being routed.
+let selected_host : Ref[String] = Ref("")
+
+///|
+/// The host the current invocation names, `""` when it runs on this machine.
+pub fn requested_host() -> String {
+  selected_host.val
+}
+
+///|
 /// Whether `--json` (or `-o json`) was asked for. Every command honors it.
 let json_mode : Ref[Bool] = Ref(false)
 
@@ -401,9 +412,12 @@ pub async fn main_cli() -> Unit {
   let explicit = remote.val.trim().to_owned()
   let selected = if explicit.length() > 0 { explicit } else { current_host() }
   let target_host = if selected == "local" { "" } else { selected }
+  selected_host.val = target_host
   if target_host.length() > 0 &&
     command != "serve" &&
     command != "host" &&
+    command != "share" &&
+    command != "bash" &&
     command != "version" &&
     command != "skills" &&
     command != "completion" &&
@@ -714,10 +728,20 @@ async fn dispatch(command : String, rest : Array[String]) -> Unit {
       cmd_serve(
         parse_args(
           rest,
-          with_common(["port", "bind"], []).0,
+          with_common(["port", "bind", "share"], []).0,
           with_common([], [
-            "ensure", "daemon", "print-token", "rotate-token", "restart",
+            "ensure", "daemon", "print-token", "rotate-token", "restart", "no-share",
           ]).1,
+        ),
+      )
+    "share" =>
+      cmd_share(parse_args(rest, with_common([], []).0, with_common([], []).1))
+    "bash" =>
+      cmd_bash(
+        parse_args(
+          rest,
+          with_common(["cwd"], []).0,
+          with_common([], ["stdin"]).1,
         ),
       )
     "host" | "hosts" =>
@@ -804,6 +828,8 @@ pub async fn print_usage() -> Unit {
     ["skills install", "install agent skills"],
     ["host add/ls/use/rm", "control other servers"],
     ["serve", "run the daemon a client talks to"],
+    ["share ls|cat|get|put|push|pull", "work in a server's shared directory"],
+    ["bash", "run a command on a server's shared host"],
     ["doctor", "check the host"],
   ]
   let text = render_table(["command", "what it does"], rows)
@@ -855,7 +881,20 @@ pub async fn print_command_help(command : String) -> Unit {
       "serbox hosts   (short for host ls)"
     "serve" =>
       "serbox serve [--port P] [--bind ADDR] [--ensure|--restart|--daemon]\n" +
-      "              [--print-token|--rotate-token] [--json]"
+      "              [--share DIR] [--no-share]\n" +
+      "              [--print-token|--rotate-token] [--json]\n" +
+      "--share serves DIR (share ls|cat|get|put|push|pull) and runs\n" +
+      "`serbox bash` commands at DIR; box commands are refused while it is set."
+    "bash" =>
+      "serbox bash [-H HOST] [--cwd DIR] [--stdin] [--] CMD...\n" +
+      "           with no CMD: an interactive bash, read from stdin\n" +
+      "Runs on the host that serves a shared directory, starting in it"
+    "share" =>
+      "serbox share ls [PATH] | cat PATH | get REMOTE [LOCAL] | put LOCAL [REMOTE]\n" +
+      "serbox share push LOCAL... REMOTE | pull REMOTE [LOCAL]\n" +
+      "serbox share info\n" +
+      "Runs against -H HOST or the current host, using that daemon's token.\n" +
+      "Paths are relative to the directory the server shares."
     "push" => "serbox push BOX LOCAL [REMOTE] [-p]"
     "pull" => "serbox pull BOX REMOTE [LOCAL]"
     "cp" => "serbox cp [-r] BOX:/path ./local   (or the other way round)"

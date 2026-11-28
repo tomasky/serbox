@@ -19,9 +19,12 @@ bin="${1:-$root/_build/native/release/build/cmd/serbox/serbox.exe}"
 
 home_a="$(mktemp -d)"
 home_b="$(mktemp -d)"
+share_home="$(mktemp -d)"
+share_dir="$(mktemp -d)"
 client="$(mktemp -d)"
 port_a=7481
 port_b=7482
+port_c=7483
 pass=0
 pids=()
 
@@ -47,13 +50,14 @@ cleanup() {
         SERBOX_HOME="$home" "$bin" rm "$name" --yes >/dev/null 2>&1 || true
       done
   done
-  rm -rf "$home_a" "$home_b" "$client"
+  rm -rf "$home_a" "$home_b" "$share_home" "$share_dir" "$client"
 }
 trap cleanup EXIT
 
 start_daemon() {
   local home="$1" port="$2"
-  (SERBOX_HOME="$home" "$bin" serve --restart --port "$port" >/dev/null)
+  shift 2
+  (SERBOX_HOME="$home" "$bin" serve --restart --port "$port" "$@" >/dev/null)
   for _ in $(seq 1 30); do
     [ -s "$home/serve-$port.pid" ] && break
     sleep 0.1
@@ -117,6 +121,88 @@ set -e
   fail "re-auth with the new token"
 "$bin" -H alpha ls >/dev/null || fail "new token rejected"
 ok "rotating a token invalidates the old one; --force re-authorizes"
+
+say "shared directory"
+start_daemon "$share_home" "$port_c" --share "$share_dir"
+"$bin" host add files --address "127.0.0.1:$port_c" --token "$(cat "$share_home/serve-token")" >/dev/null ||
+  fail "host add for the share daemon"
+"$bin" -H files share info | grep -q "$share_dir" || fail "share info"
+
+printf 'shared file\n' > "$client/a.txt"
+"$bin" -H files share put "$client/a.txt" /a.txt >/dev/null || fail "share put"
+[ "$(cat "$share_dir/a.txt")" = "shared file" ] || fail "share put wrote the file"
+[ "$("$bin" -H files share cat /a.txt)" = "shared file" ] || fail "share cat"
+"$bin" -H files share ls / | grep -q a.txt || fail "share ls"
+"$bin" -H files --json share ls / | grep -q '"kind":"file"' || fail "share ls --json"
+
+"$bin" -H files share get /a.txt "$client/b.txt" >/dev/null || fail "share get"
+cmp -s "$client/a.txt" "$client/b.txt" || fail "share get changed the bytes"
+
+mkdir -p "$share_dir/sub/dir"
+printf 'nested\n' > "$share_dir/sub/dir/n.txt"
+"$bin" -H files share put "$client/a.txt" /sub/dir/a.txt >/dev/null || fail "share put into a subdirectory"
+[ -f "$share_dir/sub/dir/a.txt" ] || fail "share put ignored the subdirectory"
+
+if "$bin" -H files share cat ../etc/passwd >/dev/null 2>&1; then
+  fail "share cat accepted a path outside the share"
+fi
+ln -s /etc "$share_dir/escape"
+if "$bin" -H files share cat escape/hostname >/dev/null 2>&1; then
+  fail "share cat followed a symlink out of the share"
+fi
+if "$bin" -H files ls >/dev/null 2>&1; then
+  fail "a share daemon answered a box command"
+fi
+ok "share ls/cat/get/put stay inside the shared directory"
+
+say "bash and tree transfers"
+[ "$("$bin" -H files bash -- 'cat a.txt')" = "shared file" ] ||
+  fail "bash did not start in the shared directory"
+[ "$("$bin" -H files bash --cwd sub -- pwd)" = "$(cd "$share_dir/sub" && pwd -P)" ] ||
+  fail "bash --cwd"
+set +e
+"$bin" -H files bash -- 'exit 3' >/dev/null 2>&1
+bash_code=$?
+set -e
+[ "$bash_code" = 3 ] || fail "bash lost the exit code (got $bash_code)"
+[ "$(printf 'piped\n' | "$bin" -H files bash --stdin -- 'cat')" = "piped" ] ||
+  fail "bash --stdin"
+
+mkdir -p "$client/tree/empty"
+printf 'leaf\n' > "$client/tree/leaf.txt"
+ln -s /etc "$client/tree/escape"
+if "$bin" -H files share push "$client/tree" /up >/dev/null 2>&1; then :; else
+  fail "share push"
+fi
+[ -f "$share_dir/up/leaf.txt" ] || fail "share push missed a file"
+[ -d "$share_dir/up/empty" ] || fail "share push dropped an empty directory"
+if [ -e "$share_dir/up/escape" ]; then
+  fail "share push copied a symlink"
+fi
+"$bin" -H files share pull /up "$client/back" >/dev/null || fail "share pull"
+cmp -s "$client/tree/leaf.txt" "$client/back/leaf.txt" ||
+  fail "share pull changed the bytes"
+[ -d "$client/back/empty" ] || fail "share pull lost an empty directory"
+"$bin" -H files share pull /a.txt "$client/c.txt" >/dev/null ||
+  fail "share pull of one file"
+cmp -s "$client/a.txt" "$client/c.txt" || fail "share pull changed the bytes"
+"$bin" -H files share push "$client/tree/leaf.txt" /up >/dev/null ||
+  fail "share push into an existing directory"
+[ -f "$share_dir/up/leaf.txt" ] || fail "share push ignored the directory"
+if "$bin" -H files share cat /up >/dev/null 2>&1; then
+  fail "share cat read a directory"
+fi
+if "$bin" -H files share get /up "$client/dir-get" >/dev/null 2>&1; then
+  fail "share get wrote a directory"
+fi
+if [ -e "$client/dir-get" ]; then
+  fail "share get left a file where a directory was requested"
+fi
+"$bin" -H files --json share push "$client/tree/leaf.txt" /up/leaf.txt |
+  grep -q '"action":"push"' || fail "share push --json"
+ok "bash runs on the host, push/pull walk a tree"
+
+"$bin" host rm files >/dev/null
 
 say "cleanup"
 "$bin" -H alpha rm on-a --yes >/dev/null || fail "rm alpha box"

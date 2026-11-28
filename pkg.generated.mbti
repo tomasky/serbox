@@ -23,6 +23,8 @@ pub async fn allocate_host_port(Int32) -> Int32
 
 pub fn ascii_lowercase(String) -> String
 
+pub fn bash_argv(Array[String]) -> Array[String]
+
 pub fn bold(String) -> String
 
 pub async fn box_blocked_reason(BoxConfig, Bool) -> String?
@@ -50,6 +52,8 @@ pub fn bundled_skill_names() -> Array[String]
 pub async fn clear_box_state(String) -> Unit
 
 pub async fn cmd_auto_suspend(Args) -> Unit
+
+pub async fn cmd_bash(Args) -> Unit
 
 pub async fn cmd_completion(Args) -> Unit
 
@@ -116,6 +120,8 @@ pub async fn cmd_run(Args) -> Unit
 pub async fn cmd_secrets(Args) -> Unit
 
 pub async fn cmd_serve(Args) -> Unit
+
+pub async fn cmd_share(Args) -> Unit
 
 pub async fn cmd_skills(Args) -> Unit
 
@@ -331,6 +337,8 @@ pub async fn remove_image(String) -> DockerResult
 
 pub fn render_table(Array[String], Array[Array[String]]) -> String
 
+pub fn requested_host() -> String
+
 pub async fn require_box(String) -> BoxConfig?
 
 pub async fn require_usable(BoxConfig, Bool) -> Unit
@@ -384,6 +392,12 @@ pub async fn serve_token(Bool) -> String
 pub fn serve_token_path() -> String
 
 pub fn set_json_mode(Bool) -> Unit
+
+pub fn share_resolve(String, String) -> String?
+
+pub async fn share_root() -> String?
+
+pub fn share_root_path() -> String
 
 pub fn shell_join(Array[String]) -> String
 
