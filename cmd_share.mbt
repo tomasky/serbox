@@ -549,7 +549,8 @@ async fn share_read(conn : @socket.Tcp, sink : ShareSink) -> ShareResult {
 ///|
 /// Turn a daemon error into something the user can act on.
 fn share_error_hint(message : String) -> String {
-  if message == "unauthorized" {
+  // `share` reports the frame's own text, `bash` prefixes it as a remote error.
+  if message == "unauthorized" || message.has_suffix("unauthorized") {
     "the daemon rejected this token; read it with `serbox serve --print-token` on the server, then `serbox host add NAME --address HOST:PORT --token T --force`"
   } else {
     message
@@ -1064,7 +1065,7 @@ pub async fn cmd_bash(args : Args) -> Unit {
   })
   conn.close()
   if code.message.length() > 0 {
-    raise CliError::Failed(1, code.message)
+    raise CliError::Failed(1, share_error_hint(code.message))
   }
   if wants_json {
     let _ = json_only(
