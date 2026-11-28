@@ -197,9 +197,11 @@ Paths are relative to the shared directory whether or not they start with `/`.
 `realpath`, so a symlink inside the share cannot be used to reach outside it.
 `get` and `put` move one file; `push` and `pull` walk directories (links are
 skipped, empty directories are kept), and `push LOCAL... REMOTE` uploads several
-sources into one directory. The root is remembered in `~/.serbox/share`, so
-`--restart`, `--ensure` and the detached daemon all pick it up, and
-`serbox serve --no-share` turns it off again.
+sources into one directory. Transfers in both directions write through a
+temporary name and rename at the end, so a transfer that stops halfway leaves
+the file that was already there instead of a truncated one. The root is
+remembered in `~/.serbox/share`, so `--restart`, `--ensure` and the detached
+daemon all pick it up, and `serbox serve --no-share` turns it off again.
 
 `serbox bash` runs as the user the daemon runs as, starting in the shared
 directory. One argument is a shell line, several are an exact argv, and no

@@ -314,9 +314,21 @@ async fn share_dispatch(
       @fs.mkdir(parent, recursive=true, allow_exist=true) catch {
         _ => return Some("cannot create '\{parent}'")
       }
-      let file = @fs.create(abs) catch {
+      // The bytes go to a temporary name and only replace the target once the
+      // client says it is done, so an upload that stops early cannot truncate a
+      // file that is already there.
+      let stamp = match @env.rand(4) {
+        Some(bytes) => hex_encode(bytes)
+        None => "part"
+      }
+      let temp = path_join(parent, ".\{path_basename(abs)}.serbox-\{stamp}")
+      let file = @fs.create(temp) catch {
         _ => return Some("cannot write '\{requested}'")
       }
+      let mut saw_eof = false
+      // A frame that is not the hex the client promised means the stream is
+      // damaged; renaming what arrived would truncate the target.
+      let mut corrupt = false
       let receiving = true
       while receiving {
         let reply_line = conn.read_until("\n") catch { _ => None }
@@ -327,6 +339,7 @@ async fn share_dispatch(
         match frame {
           @json.Json::Object(frame_fields) =>
             if frame_fields.contains("eof") {
+              saw_eof = true
               break
             } else {
               match frame_fields.get("in") {
@@ -335,19 +348,52 @@ async fn share_dispatch(
                     Some(bytes) =>
                       if bytes.length() > 0 {
                         file.write(bytes) catch {
-                          _ => break
+                          _ => {
+                            corrupt = true
+                            break
+                          }
                         }
                       }
-                    None => ()
+                    None => {
+                      corrupt = true
+                      break
+                    }
                   }
-                _ => ()
+                Some(_) => {
+                  corrupt = true
+                  break
+                }
+                None => ()
               }
             }
           _ => ()
         }
       }
       file.close()
-      None
+      if corrupt {
+        @fs.remove(temp, allow_missing=true) catch {
+          _ => ()
+        }
+        return Some("the upload was not valid data")
+      }
+      if saw_eof {
+        let mut replaced = true
+        @fs.rename(temp, abs, replace=true) catch {
+          _ => replaced = false
+        }
+        if !replaced {
+          @fs.remove(temp, allow_missing=true) catch {
+            _ => ()
+          }
+          return Some("cannot replace '\{requested}'")
+        }
+        None
+      } else {
+        @fs.remove(temp, allow_missing=true) catch {
+          _ => ()
+        }
+        Some("the upload stopped before it finished")
+      }
     }
     "stat" => {
       let abs = match share_target(root, requested, false) {
@@ -645,10 +691,16 @@ async fn share_open(
 
 ///|
 /// Send a local file as `{"in"}` frames, then `{"eof"}`.
-async fn share_send_file(conn : @socket.Tcp, file : @fs.File) -> Unit {
+async fn share_send_file(conn : @socket.Tcp, file : @fs.File) -> Bool {
   let mut sending = true
+  let mut complete = true
   while sending {
-    let chunk = file.read_some(max_len=16384) catch { _ => None }
+    let chunk = file.read_some(max_len=16384) catch {
+      _ => {
+        complete = false
+        None
+      }
+    }
     match chunk {
       None => sending = false
       Some(bytes) =>
@@ -657,14 +709,24 @@ async fn share_send_file(conn : @socket.Tcp, file : @fs.File) -> Unit {
             Map([("in", @json.Json::string(hex_encode(bytes)))]),
           )
           conn.write(frame.stringify() + "\n") catch {
-            _ => sending = false
+            _ => {
+              complete = false
+              sending = false
+            }
           }
         }
     }
   }
-  conn.write("{\"eof\":true}\n") catch {
-    _ => ()
+  if !complete {
+    // Closing without `eof` is what tells the daemon to throw its temporary
+    // file away instead of renaming a half-written one over the target.
+    conn.close()
+    return false
   }
+  conn.write("{\"eof\":true}\n") catch {
+    _ => return false
+  }
+  true
 }
 
 ///|
@@ -839,12 +901,26 @@ async fn share_store(
   source : String,
   target : String,
 ) -> Unit {
+  // Opening a directory succeeds on Linux and reads answer nothing, which would
+  // upload an empty file and call it a success.
+  let kind = @fs.kind(source) catch { _ => @fs.FileKind::Unknown }
+  match kind {
+    @fs.FileKind::Regular => ()
+    @fs.FileKind::Directory =>
+      raise CliError::Failed(4, "not a file: '\{source}'")
+    @fs.FileKind::Unknown =>
+      raise CliError::Failed(4, "no such file: '\{source}'")
+    _ => raise CliError::Failed(4, "not a regular file: '\{source}'")
+  }
   let file = @fs.open(source, mode=@fs.Mode::ReadOnly) catch {
     _ => raise CliError::Failed(4, "no such file: '\{source}'")
   }
   let conn = share_open(host, "write", target)
-  share_send_file(conn, file)
+  let sent = share_send_file(conn, file)
   file.close()
+  if !sent {
+    raise CliError::Failed(1, "could not read '\{source}' to the end")
+  }
   let result = share_read(conn, ShareSink::Discard)
   conn.close()
   share_checked(result)

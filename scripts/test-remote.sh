@@ -200,6 +200,12 @@ fi
 if [ -e "$client/dir-get" ]; then
   fail "share get left a file where a directory was requested"
 fi
+if "$bin" -H files share put "$client/tree" /dir-put >/dev/null 2>&1; then
+  fail "share put accepted a directory as a source"
+fi
+if [ -e "$share_dir/dir-put" ]; then
+  fail "share put created a file for a directory source"
+fi
 "$bin" -H files --json share push "$client/tree/leaf.txt" /up/leaf.txt |
   grep -q '"action":"push"' || fail "share push --json"
 ok "bash runs on the host, push/pull walk a tree"
