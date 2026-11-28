@@ -195,17 +195,19 @@ serbox -H files bash -- 'du -sh /srv/data'    # a command on the server
 Paths are relative to the shared directory whether or not they start with `/`.
 `..` is rejected, and the deepest existing part of a path is resolved with
 `realpath`, so a symlink inside the share cannot be used to reach outside it.
-`get` and `put` move one file; `push` and `pull` walk directories (links are
-skipped, empty directories are kept), and `push LOCAL... REMOTE` uploads several
-sources into one directory. Transfers in both directions write through a
-temporary name and rename at the end, so a transfer that stops halfway leaves
-the file that was already there instead of a truncated one. `push` and `pull`
-carry a whole tree over one connection, and the daemon drops a connection that
-stays quiet for 10 s before its first request, or 60 s between requests or
-upload frames, so a stalled peer cannot pin it. Put `--` before paths that start
-with `-`. The root is remembered in `~/.serbox/share`, so `--restart`,
-`--ensure` and the detached daemon all pick it up, and `serbox serve --no-share`
-turns it off again.
+`get` and `put` move one file; both treat an existing directory as a place to
+put it (`put ./app.log /logs` lands in `/logs/app.log`). `push` and `pull` walk
+directories (links are skipped, empty directories are kept), and
+`push LOCAL... REMOTE` uploads several sources into one directory. Transfers in
+both directions write through a temporary name and rename at the end, so a
+transfer that stops halfway leaves the file that was already there instead of a
+truncated one. `push` and `pull` carry a whole tree over one connection, and the
+daemon drops a connection that stays quiet for 10 s before its first request, or
+60 s between requests or upload frames, so a stalled peer cannot pin it. The
+client gives up in the same way after 60 s without an answer, instead of waiting
+on a dead tunnel forever. Put `--` before paths that start with `-`. The root
+is remembered in `~/.serbox/share`, so `--restart`, `--ensure` and the detached
+daemon all pick it up, and `serbox serve --no-share` turns it off again.
 
 `serbox bash` runs as the user the daemon runs as, starting in the shared
 directory. One argument is a shell line, several are an exact argv, and no

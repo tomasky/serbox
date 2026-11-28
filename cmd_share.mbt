@@ -550,12 +550,46 @@ priv struct ShareResult {
 }
 
 ///|
+/// How long a client waits for the next frame of a share answer. Every share
+/// request is answered at once and a file streams continuously, so 60 s of
+/// silence means the daemon or the tunnel is gone: giving up beats waiting
+/// forever. `bash` is not covered, since a quiet command can legitimately run
+/// for hours.
+const SHARE_READ_TIMEOUT_MS : Int32 = 60000
+
+///|
+/// One line from the daemon: `(Some(line), false)` when one arrived,
+/// `(None, false)` when the daemon closed the connection, and `(None, true)`
+/// when it stayed quiet for `millis`.
+async fn share_read_line(conn : @socket.Tcp, millis : Int32) -> (String?, Bool) {
+  let line = @async.with_timeout_opt(millis, async fn() {
+    conn.read_until("\n") catch {
+      _ => None
+    }
+  }) catch {
+    _ => None
+  }
+  match line {
+    None => (None, true)
+    Some(Some(text)) => (Some(text), false)
+    Some(None) => (None, false)
+  }
+}
+
+///|
 /// Read frames until the daemon ends the request, passing file bytes to `sink`.
+/// A silent peer is given up on after [`SHARE_READ_TIMEOUT_MS`].
 async fn share_read(conn : @socket.Tcp, sink : ShareSink) -> ShareResult {
   let result : ShareResult = { code: 1, message: "", value: None, }
   let reading = true
   while reading {
-    let reply_line = conn.read_until("\n") catch { _ => None }
+    let (reply_line, quiet) = share_read_line(conn, SHARE_READ_TIMEOUT_MS)
+    if quiet {
+      // A daemon that stops answering must not hold the terminal open: say
+      // what happened and let the caller clean up its temporary file.
+      result.message = "the daemon stopped answering for 60 s; check `serbox host ls` and the tunnel"
+      break
+    }
     let frame = match reply_line {
       None => break
       Some(text) => @json.parse(text) catch { _ => break }
@@ -846,20 +880,37 @@ async fn share_get(host : HostRecord, remote : String, into : String?) -> Unit {
 }
 
 ///|
+/// Where `put` writes: a trailing slash or a directory that is already there
+/// means "into it", as with `cp`, so `put ./app.log /logs` lands in the
+/// directory that `get` would also treat as a destination.
+fn share_put_target(
+  remote : String,
+  source : String,
+  remote_is_dir : Bool,
+) -> String {
+  if remote_is_dir || remote.clamped_view().has_suffix("/") {
+    path_join(remote, path_basename(source))
+  } else {
+    remote
+  }
+}
+
+///|
 /// `serbox share put LOCAL [REMOTE]`: copy a file into the shared directory.
 async fn share_put(
   host : HostRecord,
   source : String,
   remote : String?,
 ) -> Unit {
-  let mut target = match remote {
+  let wanted = match remote {
     Some(path) => path
     None => path_basename(source)
   }
-  if target.clamped_view().has_suffix("/") {
-    target = path_join(target, path_basename(source))
-  }
+  // Ask the daemon before uploading: a directory is somewhere to put the
+  // file, not a file to replace.
   let conn = share_connect(host)
+  let remote_is_dir = share_stat_on(conn, wanted, host.name) == "dir"
+  let target = share_put_target(wanted, source, remote_is_dir)
   share_store_on(conn, source, target, host.name)
   conn.close()
   if json_only(

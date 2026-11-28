@@ -142,6 +142,11 @@ mkdir -p "$share_dir/sub/dir"
 printf 'nested\n' > "$share_dir/sub/dir/n.txt"
 "$bin" -H files share put "$client/a.txt" /sub/dir/a.txt >/dev/null || fail "share put into a subdirectory"
 [ -f "$share_dir/sub/dir/a.txt" ] || fail "share put ignored the subdirectory"
+# A directory that already exists is somewhere to put the file, not a file to
+# replace: `get` has always read its target that way.
+"$bin" -H files share put "$client/a.txt" /sub >/dev/null ||
+  fail "share put into an existing directory"
+[ -f "$share_dir/sub/a.txt" ] || fail "share put did not use the existing directory"
 
 if "$bin" -H files share cat ../etc/passwd >/dev/null 2>&1; then
   fail "share cat accepted a path outside the share"

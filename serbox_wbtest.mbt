@@ -99,6 +99,34 @@ test "ssh targets cannot be mistaken for ssh options" {
 }
 
 ///|
+test "put treats an existing directory as a destination" {
+  // `put ./app.log /logs` with /logs already a directory must not try to
+  // replace the directory; `get` has always read the target the same way.
+  assert_eq(share_put_target("/logs", "./app.log", true), "/logs/app.log")
+  assert_eq(share_put_target("/logs/", "./app.log", false), "/logs/app.log")
+  assert_eq(
+    share_put_target("/logs/app.log", "./app.log", false),
+    "/logs/app.log",
+  )
+}
+
+///|
+async test "a daemon that stays quiet is not waited on forever" {
+  let addr = @socket.Addr::parse("127.0.0.1:0") catch {
+    _ => abort("cannot build a loopback address")
+  }
+  // Nothing accepts, so the connection sits in the backlog and no byte ever
+  // arrives: the read must give up and report the silence, not hang.
+  let server = @socket.TcpServer(addr, reuse_addr=true)
+  let conn = @socket.Tcp::connect(server.addr)
+  let (line, quiet) = share_read_line(conn, 100)
+  assert_true(quiet)
+  assert_eq(line, None)
+  conn.close()
+  server.close()
+}
+
+///|
 test "shell single quoting keeps values literal" {
   assert_eq(shell_single_quote("plain"), "'plain'")
   assert_eq(shell_single_quote("a b"), "'a b'")
