@@ -285,7 +285,10 @@ async fn serve_spawn(
           return
         }
       }
-      exit_box.code = process.wait()
+      let status = process.wait()
+      // A child that died from a signal comes back negative; shells and scripts
+      // expect 128 + signal (137 for SIGKILL, 143 for SIGTERM).
+      exit_box.code = if status < 0 { 128 - status } else { status }
       out_w.close()
       err_w.close()
     })

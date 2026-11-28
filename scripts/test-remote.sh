@@ -165,6 +165,11 @@ set +e
 bash_code=$?
 set -e
 [ "$bash_code" = 3 ] || fail "bash lost the exit code (got $bash_code)"
+set +e
+"$bin" -H files bash -- 'kill -9 $$' >/dev/null 2>&1
+bash_signal=$?
+set -e
+[ "$bash_signal" = 137 ] || fail "bash reported $bash_signal for SIGKILL, not 137"
 [ "$(printf 'piped\n' | "$bin" -H files bash --stdin -- 'cat')" = "piped" ] ||
   fail "bash --stdin"
 "$bin" -H files --json bash -- 'echo json-ok' |
