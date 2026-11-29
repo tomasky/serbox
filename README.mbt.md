@@ -261,8 +261,10 @@ serbox exec dev -- printf '%s\n' 'a b'        # argv
 ```
 
 Exit codes follow the documented contract: `2` usage, `4` not found, `75`
-retryable, `124` timeout, `130` interrupted, anything else is the command's own
-status. `--json` prints `{"error":{"code","message"}}` on stdout and one human
+retryable, `124` timeout, `130` interrupted, `141` the reader of `bash` or
+`share cat` went away (`| head`), anything else is the command's own status.
+The client stops reading as soon as its own output is closed, so a pipeline
+does not wait for a long file or an endless command. `--json` prints `{"error":{"code","message"}}` on stdout and one human
 line on stderr, so scripts can parse stdout without losing the reason.
 
 ### Agent skills

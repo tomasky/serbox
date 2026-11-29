@@ -310,7 +310,9 @@ async fn serve_spawn(
     out_task.wait()
     err_task.wait()
   })
-  send_frame(
+  // The client may already be gone (it hung up on a closed pipe); the exit
+  // frame is best effort like every other frame.
+  let _ = send_frame(
     conn,
     write_lock,
     @json.Json::object(
@@ -332,11 +334,16 @@ async fn send_frame(
   conn : @socket.Tcp,
   lock : @async.Mutex,
   value : @json.Json,
-) -> Unit {
+) -> Bool {
   lock.acquire()
   let line = value.stringify() + "\n"
-  let _ = conn.write(line) catch { _ => () }
+  let mut sent = true
+  conn.write(line) catch {
+    _ => sent = false
+  }
   lock.release()
+  // A client that is gone stays gone; the caller decides what to do with it.
+  sent
 }
 
 ///|
@@ -353,13 +360,20 @@ async fn pump_child_to_client(
       None => return
       Some(bytes) =>
         if bytes.length() > 0 {
-          send_frame(
+          let sent = send_frame(
             conn,
             lock,
             @json.Json::object(
               Map([(field, @json.Json::string(hex_encode(bytes)))]),
             ),
           )
+          // Nobody is listening any more: stop pulling the child's output, so
+          // an endless command (`yes | head`) dies of SIGPIPE instead of
+          // filling a pipe for a client that left.
+          if !sent {
+            reader.close()
+            return
+          }
         }
     }
   }
@@ -1363,15 +1377,22 @@ priv struct StdinPump {
 }
 
 ///|
+/// `EPIPE` on Linux and macOS: whatever was reading our stdout is gone. A
+/// pipeline (`| head`) treats that as the end of a command instead of a crash,
+/// and so does `serbox bash`.
+const BROKEN_PIPE_ERRNO : Int32 = 32
+
+///|
 /// Read `out`/`err`/`exit` frames until the remote command ends.
 async fn read_remote_frames(conn : @socket.Tcp, code : ExitBox) -> Unit {
-  while true {
-    let line = conn.read_until("\n") catch { _ => return }
+  let mut done = false
+  while done == false {
+    let line = conn.read_until("\n") catch { _ => break }
     let text = match line {
-      None => return
+      None => break
       Some(text) => text
     }
-    let frame = @json.parse(text) catch { _ => return }
+    let frame = @json.parse(text) catch { _ => break }
     match frame {
       @json.Json::Object(fields) => {
         match fields.get("out") {
@@ -1380,7 +1401,24 @@ async fn read_remote_frames(conn : @socket.Tcp, code : ExitBox) -> Unit {
               Some(bytes) =>
                 if bytes.length() > 0 {
                   @stdio.stdout.write(bytes) catch {
-                    _ => ()
+                    @os_error.OSError(errno, ..) =>
+                      if errno == BROKEN_PIPE_ERRNO {
+                        // `serbox bash -- yes | head -1`: the reader is gone,
+                        // so stop pulling frames and exit the way a shell
+                        // reports SIGPIPE instead of draining an endless
+                        // stream.
+                        code.code = 141
+                        return
+                      } else {
+                        code.message = "cannot write to standard output"
+                        code.code = 1
+                        return
+                      }
+                    _ => {
+                      code.message = "cannot write to standard output"
+                      code.code = 1
+                      return
+                    }
                   }
                 }
               None => ()
@@ -1403,23 +1441,32 @@ async fn read_remote_frames(conn : @socket.Tcp, code : ExitBox) -> Unit {
         match fields.get("exit") {
           Some(@json.Json::Number(value, ..)) => {
             code.code = value.to_int()
-            return
+            done = true
           }
           _ => ()
         }
-        match fields.get("error") {
-          Some(@json.Json::String(message)) => {
-            // Let main report this in the client's chosen format (JSON
-            // included) instead of printing a bare human line.
-            code.message = "remote error: \{message}"
-            code.code = 1
-            return
+        if done == false {
+          match fields.get("error") {
+            Some(@json.Json::String(message)) => {
+              // Let main report this in the client's chosen format (JSON
+              // included) instead of printing a bare human line.
+              code.message = "remote error: \{message}"
+              code.code = 1
+              done = true
+            }
+            _ => ()
           }
-          _ => ()
         }
       }
       _ => ()
     }
+  }
+  if done == false && code.message.length() == 0 {
+    // The stream ended without `exit` or `error`, so the daemon or the tunnel
+    // died while the command was still running. Exiting 1 in silence would
+    // read as the command's own status.
+    code.message = "the daemon closed the connection before the command finished"
+    code.code = 1
   }
 }
 

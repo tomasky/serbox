@@ -181,6 +181,17 @@ if ! timeout 5 "$bin" -H files bash --stdin -- 'exit 0' < <(sleep 10) >/dev/null
 fi
 [ "$(printf 'piped\n' | "$bin" -H files bash --stdin -- 'cat')" = "piped" ] ||
   fail "bash --stdin"
+# A reader that hangs up (`| head`) ends the command instead of leaving the
+# client to drain an endless stream; the status is what a shell reports for
+# SIGPIPE.
+set +o pipefail
+set +o errexit
+timeout 10 "$bin" -H files bash -- 'yes' | head -1 >/dev/null
+sigpipe_status=${PIPESTATUS[0]}
+set -o pipefail
+set -o errexit
+[ "$sigpipe_status" = 141 ] ||
+  fail "bash kept running after its reader hung up (exit $sigpipe_status)"
 "$bin" -H files --json bash -- 'echo json-ok' |
   grep -q '"stdout":"json-ok' || fail "bash --json"
 

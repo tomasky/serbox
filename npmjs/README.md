@@ -198,6 +198,7 @@ Exit codes:
 | `75` | retryable: image pull or container start failed |
 | `124` | command timed out |
 | `130` | interrupted (Ctrl-C) |
+| `141` | the reader went away (`bash` or `share cat` piped into `head`) |
 | other | the command's own exit status |
 
 ## Agent skills

@@ -547,6 +547,9 @@ priv struct ShareResult {
   mut code : Int32
   mut message : String
   mut value : @json.Json?
+  /// The local sink could not take the bytes (a closed pipe, a full disk).
+  /// The transfer must not be treated as complete.
+  mut write_failed : Bool
 }
 
 ///|
@@ -580,7 +583,12 @@ async fn share_read_line(conn : @socket.Tcp, millis : Int32) -> (String?, Bool) 
 /// Read frames until the daemon ends the request, passing file bytes to `sink`.
 /// A silent peer is given up on after [`SHARE_READ_TIMEOUT_MS`].
 async fn share_read(conn : @socket.Tcp, sink : ShareSink) -> ShareResult {
-  let result : ShareResult = { code: 1, message: "", value: None, }
+  let result : ShareResult = {
+    code: 1,
+    message: "",
+    value: None,
+    write_failed: false,
+  }
   let reading = true
   while reading {
     let (reply_line, quiet) = share_read_line(conn, SHARE_READ_TIMEOUT_MS)
@@ -603,8 +611,29 @@ async fn share_read(conn : @socket.Tcp, sink : ShareSink) -> ShareResult {
                 if bytes.length() > 0 {
                   match sink {
                     Discard => ()
-                    Stdout => @stdio.stdout.write(bytes) catch { _ => () }
-                    LocalFile(file) => file.write(bytes) catch { _ => () }
+                    Stdout =>
+                      @stdio.stdout.write(bytes) catch {
+                        @os_error.OSError(errno, ..) =>
+                          if errno == BROKEN_PIPE_ERRNO {
+                            result.write_failed = true
+                          } else {
+                            result.message = "cannot write to standard output"
+                            result.write_failed = true
+                          }
+                        _ => {
+                          result.message = "cannot write to standard output"
+                          result.write_failed = true
+                        }
+                      }
+                    LocalFile(file) =>
+                      file.write(bytes) catch {
+                        _ => result.write_failed = true
+                      }
+                  }
+                  if result.write_failed {
+                    // Stop reading: whatever is left has nowhere to go, and a
+                    // caller must not rename a half-written file.
+                    break
                   }
                 }
               None => ()
@@ -850,6 +879,14 @@ async fn share_cat(host : HostRecord, path : String) -> Unit {
   let conn = share_open(host, "read", path)
   let result = share_read(conn, ShareSink::Stdout)
   conn.close()
+  if result.write_failed {
+    if result.message.length() > 0 {
+      raise CliError::Failed(1, result.message)
+    }
+    // `serbox share cat big | head` is the reader's choice, not an error: exit
+    // the way a SIGPIPE'd process would instead of downloading the rest.
+    serbox_exit(141)
+  }
   share_checked(result)
 }
 
@@ -956,6 +993,13 @@ async fn share_fetch_on(
   }
   let result = share_read(conn, ShareSink::LocalFile(file))
   file.close()
+  if result.write_failed {
+    // Renaming now would put a short file over a good one.
+    @fs.remove(temp, allow_missing=true) catch {
+      _ => ()
+    }
+    raise CliError::Failed(1, "cannot write '\{target}'")
+  }
   if result.message.length() > 0 || result.code != 0 {
     @fs.remove(temp, allow_missing=true) catch {
       _ => ()
@@ -1126,8 +1170,8 @@ async fn share_read_collected(
 ) -> Unit {
   let out = StringBuilder()
   let err = StringBuilder()
-  let reading = true
-  while reading {
+  let mut done = false
+  while done == false {
     let line = conn.read_until("\n") catch { _ => break }
     let text = match line {
       None => break
@@ -1155,21 +1199,28 @@ async fn share_read_collected(
         match fields.get("exit") {
           Some(@json.Json::Number(value, ..)) => {
             code.code = value.to_int()
-            break
+            done = true
           }
           _ => ()
         }
-        match fields.get("error") {
-          Some(@json.Json::String(message)) => {
-            code.message = "remote error: \{message}"
-            code.code = 1
-            break
+        if done == false {
+          match fields.get("error") {
+            Some(@json.Json::String(message)) => {
+              code.message = "remote error: \{message}"
+              code.code = 1
+              done = true
+            }
+            _ => ()
           }
-          _ => ()
         }
       }
       _ => ()
     }
+  }
+  if done == false && code.message.length() == 0 {
+    // No `exit` frame: the daemon or the tunnel died mid-command.
+    code.message = "the daemon closed the connection before the command finished"
+    code.code = 1
   }
   into.stdout = out.to_string()
   into.stderr = err.to_string()
