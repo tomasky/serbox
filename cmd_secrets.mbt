@@ -302,13 +302,10 @@ async fn secret_value_from_stdin(name : String) -> String {
 ///|
 async fn save_secrets(secrets : Map[String, String]) -> Unit {
   let path = secrets_path()
-  let written = @fs.write_file(
-    path,
-    @json.to_json(secrets).stringify(),
-    create_mode=@fs.CreateOrTruncate,
-    permission=0o600,
-  ) catch {
+  // Replace through write_secret's temporary file: a write that fails partway
+  // would otherwise truncate the store, which reads back as "no secrets" and
+  // silently loses every value.
+  write_secret(path, @json.to_json(secrets).stringify()) catch {
     _ => raise CliError::Failed(1, "could not write \{path}")
   }
-  ignore(written)
 }

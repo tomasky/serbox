@@ -1021,7 +1021,14 @@ async fn share_fetch_on(
     }
   } else {
     @fs.rename(temp, target, replace=true) catch {
-      _ => raise CliError::Failed(1, "cannot replace '\{target}'")
+      _ => {
+        // The target cannot take the bytes (a directory, a read-only parent),
+        // so do not leave the hidden partial download behind.
+        @fs.remove(temp, allow_missing=true) catch {
+          _ => ()
+        }
+        raise CliError::Failed(1, "cannot replace '\{target}'")
+      }
     }
   }
   share_checked(result)

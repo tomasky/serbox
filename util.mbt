@@ -73,7 +73,9 @@ pub fn path_basename(path : String) -> String {
 ///|
 /// `mkdir -p`.
 pub async fn ensure_dir(path : String) -> Unit {
-  @fs.mkdir(path, recursive=true, allow_exist=true)
+  @fs.mkdir(path, recursive=true, allow_exist=true) catch {
+    _ => raise CliError::Failed(1, "cannot create '\{path}'")
+  }
 }
 
 ///|
@@ -102,8 +104,24 @@ async fn write_text_mode(
     path_dirname(path),
     ".serbox-tmp-\{serbox_getpid()}-\{stamp}",
   )
-  @fs.write_file(tmp, text, create_mode=@fs.CreateOrTruncate, permission~)
-  @fs.rename(tmp, path, replace=true)
+  // A failed write must not leave the half-written temporary behind, and it
+  // must name the record rather than leak an `OSError` from the fs layer.
+  @fs.write_file(tmp, text, create_mode=@fs.CreateOrTruncate, permission~) catch {
+    _ => {
+      @fs.remove(tmp, allow_missing=true) catch {
+        _ => ()
+      }
+      raise CliError::Failed(1, "cannot write '\{path}'")
+    }
+  }
+  @fs.rename(tmp, path, replace=true) catch {
+    _ => {
+      @fs.remove(tmp, allow_missing=true) catch {
+        _ => ()
+      }
+      raise CliError::Failed(1, "cannot replace '\{path}'")
+    }
+  }
 }
 
 ///|
@@ -556,6 +574,12 @@ pub async fn read_lines(path : String) -> Array[String] {
     None => []
   }
 }
+
+///|
+/// `EPIPE` on Linux and macOS: whatever was reading our stdout is gone. A
+/// pipeline (`| head`) treats that as the end of a command instead of a crash,
+/// and so do `share cat` and `bash`.
+pub const BROKEN_PIPE_ERRNO : Int32 = 32
 
 ///|
 /// FFI: `isatty(3)`, so color decisions match the terminal.

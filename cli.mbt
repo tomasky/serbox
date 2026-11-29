@@ -47,18 +47,48 @@ pub fn json_requested() -> Bool {
 }
 
 ///|
+/// Write a command's own output. A closed pipe is the reader's choice, not a
+/// crash: finish quietly the way the top-level handler used to. Any other
+/// failure names the stream instead of leaking an `OSError` from the stdio
+/// layer.
+async fn write_stdout(text : String) -> Unit {
+  @stdio.stdout.write(text) catch {
+    @os_error.OSError(errno, ..) =>
+      if errno == BROKEN_PIPE_ERRNO {
+        serbox_exit(0)
+      } else {
+        raise CliError::Failed(1, "cannot write to standard output")
+      }
+    _ => raise CliError::Failed(1, "cannot write to standard output")
+  }
+}
+
+///|
+/// Write to stdout when a failure has no better place to go: the real error is
+/// already on its way to stderr, so a full disk must not replace it.
+async fn write_stdout_quiet(text : String) -> Unit {
+  @stdio.stdout.write(text) catch {
+    _ => ()
+  }
+}
+
+///|
 pub async fn out(text : String) -> Unit {
-  @stdio.stdout.write(text)
+  write_stdout(text)
 }
 
 ///|
 pub async fn line(text : String) -> Unit {
-  @stdio.stdout.write(text + "\n")
+  write_stdout(text + "\n")
 }
 
 ///|
+/// A diagnostic on stderr. A closed stderr must not turn into a second failure
+/// on top of the one being reported.
 pub async fn eline(text : String) -> Unit {
-  @stdio.stderr.write(text + "\n")
+  @stdio.stderr.write(text + "\n") catch {
+    _ => ()
+  }
 }
 
 ///|
@@ -66,7 +96,7 @@ pub async fn eline(text : String) -> Unit {
 /// print a table call this and then the table only when it returns false.
 pub async fn json_only(value : @json.Json) -> Bool {
   if json_mode.val {
-    @stdio.stdout.write(value.stringify() + "\n")
+    write_stdout(value.stringify() + "\n")
     true
   } else {
     false
@@ -465,7 +495,7 @@ pub async fn main_cli() -> Unit {
 ///|
 async fn report_usage(message : String) -> Unit {
   if json_mode.val {
-    line(
+    write_stdout_quiet(
       @json.Json::object(
         Map([
           (
@@ -478,7 +508,8 @@ async fn report_usage(message : String) -> Unit {
             ),
           ),
         ]),
-      ).stringify(),
+      ).stringify() +
+      "\n",
     )
   }
   eline("serbox: \{message}")
@@ -490,7 +521,7 @@ async fn report_usage(message : String) -> Unit {
 async fn report_failure(code : Int32, message : String) -> Unit {
   let name = error_code_name(code)
   if json_mode.val {
-    line(
+    write_stdout_quiet(
       @json.Json::object(
         Map([
           (
@@ -503,7 +534,8 @@ async fn report_failure(code : Int32, message : String) -> Unit {
             ),
           ),
         ]),
-      ).stringify(),
+      ).stringify() +
+      "\n",
     )
   }
   eline("serbox: error \{name}: \{message}")

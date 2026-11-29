@@ -7,6 +7,8 @@ import {
 }
 
 // Values
+pub const BROKEN_PIPE_ERRNO : Int32 = 32
+
 pub const DEFAULT_SERVE_PORT : Int32 = 7373
 
 pub async fn all_boxes() -> Array[BoxConfig]

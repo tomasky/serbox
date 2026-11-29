@@ -963,6 +963,14 @@ async fn ensure_tunnel(host : HostRecord) -> Unit {
       return
     }
   }
+  if host.target.trim().length() == 0 {
+    // A `--address` host has no tunnel to restart: the daemon is simply down.
+    // Saying so beats `start_tunnel`'s "add it again with host add".
+    raise CliError::Failed(
+      1,
+      "cannot reach the daemon for '\{host.name}' at 127.0.0.1:\{host.local_port}; start it on that machine with `serbox serve --port \{host.remote_port}`",
+    )
+  }
   start_tunnel(host)
 }
 
@@ -1375,12 +1383,6 @@ async fn pump_stdin_to_remote(conn : @socket.Tcp, pump : StdinPump) -> Unit {
 priv struct StdinPump {
   mut done : Bool
 }
-
-///|
-/// `EPIPE` on Linux and macOS: whatever was reading our stdout is gone. A
-/// pipeline (`| head`) treats that as the end of a command instead of a crash,
-/// and so does `serbox bash`.
-const BROKEN_PIPE_ERRNO : Int32 = 32
 
 ///|
 /// Read `out`/`err`/`exit` frames until the remote command ends.
