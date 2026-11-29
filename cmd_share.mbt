@@ -155,15 +155,20 @@ fn share_number(fields : Map[String, @json.Json], key : String) -> Int64 {
 
 ///|
 /// One newline-delimited JSON frame to a client.
-async fn share_send(conn : @socket.Tcp, value : @json.Json) -> Unit {
+async fn share_send(conn : @socket.Tcp, value : @json.Json) -> Bool {
   let frame_line = value.stringify() + "\n"
-  let _ = conn.write(frame_line) catch { _ => () }
+  let mut sent = true
+  conn.write(frame_line) catch {
+    _ => sent = false
+  }
+  // A client that hung up stays gone; the sender decides when to stop.
+  sent
 }
 
 ///|
 /// Tell the client why a share request failed.
 async fn share_fail(conn : @socket.Tcp, message : String) -> Unit {
-  share_send(
+  let _ = share_send(
     conn,
     @json.Json::object(Map([("error", @json.Json::string(message))])),
   )
@@ -174,7 +179,7 @@ async fn share_fail(conn : @socket.Tcp, message : String) -> Unit {
 /// used by a daemon with no share, so `host add` can verify a token before
 /// anyone knows what the server serves.
 async fn share_ping(conn : @socket.Tcp, root : String) -> Unit {
-  share_send(
+  let _ = share_send(
     conn,
     @json.Json::object(
       Map([
@@ -189,7 +194,10 @@ async fn share_ping(conn : @socket.Tcp, root : String) -> Unit {
 ///|
 /// End a successful share request, the same `{"exit":0}` frame a command uses.
 async fn share_ok(conn : @socket.Tcp) -> Unit {
-  share_send(conn, @json.Json::object(Map([("exit", @json.Json::number(0.0))])))
+  let _ = share_send(
+    conn,
+    @json.Json::object(Map([("exit", @json.Json::number(0.0))])),
+  )
 }
 
 ///|
@@ -258,7 +266,7 @@ async fn share_dispatch(
           ),
         )
       }
-      share_send(
+      let _ = share_send(
         conn,
         @json.Json::object(
           Map([
@@ -292,12 +300,17 @@ async fn share_dispatch(
           None => break
           Some(bytes) =>
             if bytes.length() > 0 {
-              share_send(
+              let sent = share_send(
                 conn,
                 @json.Json::object(
                   Map([("out", @json.Json::string(hex_encode(bytes)))]),
                 ),
               )
+              // `share cat big | head` closes the client's end, so keep
+              // reading a file nobody wants for nobody.
+              if !sent {
+                break
+              }
             }
         }
       }
@@ -419,7 +432,7 @@ async fn share_dispatch(
       } else {
         0L
       }
-      share_send(
+      let _ = share_send(
         conn,
         @json.Json::object(
           Map([
@@ -803,9 +816,9 @@ async fn share_send_file(conn : @socket.Tcp, file : @fs.File) -> Bool {
     }
   }
   if !complete {
-    // Closing without `eof` is what tells the daemon to throw its temporary
-    // file away instead of renaming a half-written one over the target.
-    conn.close()
+    // The caller closes the connection without `eof`, which tells the daemon to
+    // throw its temporary file away instead of renaming a half-written one over
+    // the target.
     return false
   }
   conn.write("{\"eof\":true}\n") catch {
@@ -818,8 +831,10 @@ async fn share_send_file(conn : @socket.Tcp, file : @fs.File) -> Bool {
 /// `serbox share ls [PATH]`: list the shared directory.
 async fn share_ls(host : HostRecord, path : String) -> Unit {
   let conn = share_open(host, "list", path)
+  // A failed request unwinds through `defer`, so the socket goes even when the
+  // command raises instead of leaving it to the process exit.
+  defer conn.close()
   let result = share_read(conn, ShareSink::Discard)
-  conn.close()
   share_checked(result)
   let frame = match result.value {
     Some(value) => value
@@ -877,8 +892,8 @@ async fn share_ls(host : HostRecord, path : String) -> Unit {
 /// `serbox share cat PATH`: print a file from the shared directory.
 async fn share_cat(host : HostRecord, path : String) -> Unit {
   let conn = share_open(host, "read", path)
+  defer conn.close()
   let result = share_read(conn, ShareSink::Stdout)
-  conn.close()
   if result.write_failed {
     if result.message.length() > 0 {
       raise CliError::Failed(1, result.message)
@@ -901,8 +916,8 @@ async fn share_get(host : HostRecord, remote : String, into : String?) -> Unit {
     target = path_join(target, path_basename(remote))
   }
   let conn = share_connect(host)
+  defer conn.close()
   share_fetch_on(conn, remote, target, host.name)
-  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -946,10 +961,10 @@ async fn share_put(
   // Ask the daemon before uploading: a directory is somewhere to put the
   // file, not a file to replace.
   let conn = share_connect(host)
+  defer conn.close()
   let remote_is_dir = share_stat_on(conn, wanted, host.name) == "dir"
   let target = share_put_target(wanted, source, remote_is_dir)
   share_store_on(conn, source, target, host.name)
-  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -1038,7 +1053,9 @@ async fn share_store_on(
   let sent = share_send_file(conn, file)
   file.close()
   if !sent {
-    raise CliError::Failed(1, "could not read '\{source}' to the end")
+    // Either the source could not be read to the end or the daemon hung up;
+    // both leave an upload that must not be reported as done.
+    raise CliError::Failed(1, "could not send '\{source}' to the daemon")
   }
   share_checked(share_read(conn, ShareSink::Discard))
 }
@@ -1047,8 +1064,8 @@ async fn share_store_on(
 /// `serbox share info`: prove the token works and show what the server serves.
 async fn share_info(host : HostRecord) -> Unit {
   let conn = share_open(host, "ping", "")
+  defer conn.close()
   let result = share_read(conn, ShareSink::Discard)
-  conn.close()
   share_checked(result)
   let frame = match result.value {
     Some(value) => value
@@ -1256,6 +1273,7 @@ pub async fn cmd_bash(args : Args) -> Unit {
     None => ()
   }
   let conn = share_connect(host)
+  defer conn.close()
   conn.write(@json.Json::object(fields).stringify() + "\n") catch {
     _ =>
       raise CliError::Failed(
@@ -1283,7 +1301,6 @@ pub async fn cmd_bash(args : Args) -> Unit {
     }
     pump.done = true
   })
-  conn.close()
   if code.message.length() > 0 {
     raise CliError::Failed(1, share_error_hint(code.message))
   }
@@ -1509,6 +1526,7 @@ async fn share_push(
   remote : String,
 ) -> Unit {
   let conn = share_connect(host)
+  defer conn.close()
   let counts : ShareCounts = { files: 0, dirs: 0, }
   let mut into = remote
   if sources.length() == 1 {
@@ -1531,7 +1549,6 @@ async fn share_push(
       counts.dirs = counts.dirs + done.dirs
     }
   }
-  conn.close()
   if json_only(
       @json.Json::object(
         Map([
@@ -1560,8 +1577,8 @@ async fn share_pull(host : HostRecord, remote : String, at : String) -> Unit {
     at
   }
   let conn = share_connect(host)
+  defer conn.close()
   let counts = share_download(conn, remote, at, host.name)
-  conn.close()
   if json_only(
       @json.Json::object(
         Map([
