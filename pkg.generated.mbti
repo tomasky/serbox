@@ -383,6 +383,10 @@ pub fn serbox_home() -> String
 
 pub let serbox_version : String
 
+pub async fn serve_advertise() -> String
+
+pub fn serve_advertise_path() -> String
+
 pub fn serve_log_path() -> String
 
 pub async fn serve_loop(String, Int32) -> Unit
@@ -554,6 +558,7 @@ pub(all) struct HostRecord {
   mut token : String
   mut tunnel_pid : Int32
   mut created_at : Int64
+  mut remote_host : String
 }
 
 #derive(@debug.Debug, @json.FromJson, @json.ToJson)

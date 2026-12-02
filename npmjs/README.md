@@ -155,7 +155,8 @@ Rootful Podman with its default bridge network behaves closest to Docker.
 | `templates`, `usage`, `gc [--dry-run]` | host information and idle cleanup |
 | `doctor`, `completion bash\|zsh\|fish`, `update` | host and shell help |
 | `skills list`, `skills install` | install bundled agent skills |
-| `serve`, `host add\|ls\|use\|current\|rm` | run and use boxes on another server |
+| `serve [--advertise HOST]`, `host add\|ls\|use\|current\|rm` | run and use boxes on another server |
+| `host add NAME --grant serbox://HOST:PORT#TOKEN` | join a daemon with no ssh and no tunnel |
 | `serve --share DIR`, `share ls\|cat\|get\|put\|push\|pull`, `bash -- CMD` | serve and use one directory on a server |
 | `version`, `help [COMMAND]` | version and help |
 
@@ -248,49 +249,150 @@ to `/data/.serbox/secrets.env` inside a running box for tools that read a file.
 
 ## Boxes on another server
 
-A box lives on one Linux host, but you do not have to sit on that host. Run a
-small daemon there, register it from your laptop, and every command works
-against it — even from a laptop with no Docker installed.
+A box lives on one Linux host, but you do not have to sit on that host. One
+small authenticated daemon on the server (`serbox serve`) is enough: `create`,
+`exec`, snapshots, jobs and ports then work from any machine, including one with
+no Docker installed.
+
+There are three ways to reach that daemon. They differ in exactly two respects:
+whether the server accepts an inbound connection on the daemon port, and whether
+a client needs ssh at all.
+
+| Path | Inbound port | ssh on clients | Use it when |
+| --- | --- | --- | --- |
+| ssh tunnel, `host add me@host` | none, only ssh/22 | yes | one or two clients, and you already ssh in |
+| grant, `host add --grant ...` | the daemon port | no | several clients share one server over a private network |
+| relay, ngrok / frp / Tailscale | none, the daemon dials out | no | several clients, no port to open, no ssh to hand out |
+
+"No inbound port, no ssh, many clients" is not available without the third row:
+that combination needs a relay. Pick the row that matches what you can open.
+
+### Path A: ssh tunnel
 
 On the server, once:
 
 ```bash
-serbox serve --ensure          # 127.0.0.1:7373, prints the token
-serbox serve --print-token     # show it again later
+serbox serve --ensure            # start on 127.0.0.1:7373, prints the token
+serbox serve --print-token       # show the token later
 ```
 
-On the laptop:
+On your laptop:
 
 ```bash
-# checks/installs serbox on the server, starts the daemon, opens an ssh tunnel
+# checks/installs serbox on the server, starts the daemon, opens a local
+# tunnel and stores that host's token
 serbox host add prod me@prod.example.com
 
-serbox host use prod
+serbox host use prod             # make it the default
 serbox create --name dev --template node
 serbox exec dev -- 'node --version'
-serbox ssh dev
-serbox host use local          # back to this machine
+serbox ssh dev                   # ssh -t through the server
+serbox host use local            # back to this machine
 ```
 
-`serbox -H prod ls` pins one command to a host without changing the default.
-`serbox host ls` shows hosts, their state and the current marker. Tunnels are
-started on demand and reused.
+The tunnel is `ssh -N -L 127.0.0.1:<local>:127.0.0.1:7373 me@prod`: the client
+listens on its own loopback and every byte rides the ssh session that is already
+open. Nothing on the server has to be opened beyond 22, and the daemon keeps
+listening on `127.0.0.1` only — the forwarding hop happens inside the server,
+from its own loopback to its own loopback.
 
-Each host has its own token in `~/.serbox/hosts.json` (mode `0600`), so servers
-never share credentials. Rotate a server's token with
-`serbox serve --rotate-token` on that server, then re-authorize clients with
-`serbox host add NAME ... --force`.
+`serbox -H prod ls` pins one command to a host without changing the default;
+`serbox host ls` lists hosts with their state and current marker (`connected`
+for a live tunnel, `grant` for a direct daemon, `down` otherwise); `serbox host
+rm prod` forgets one. Tunnels are started on demand and reused.
 
-A host added by ssh needs `ssh` and either `serbox` in `PATH` or `--install`.
-An air-gapped or pre-tunnelled server can be registered directly:
+A host added by ssh needs `ssh` and either `serbox` in the server's `PATH` or
+`--install` (which runs `install.sh`). Note that non-interactive ssh does not
+read `~/.bashrc`, so an install into `~/.local/bin` is found by looking there
+explicitly, not by trusting `command -v`. A daemon that is reachable some other
+way — a tunnel you made yourself, a VPN — can be registered by address:
 
 ```bash
 serbox host add prod --address 127.0.0.1:7373 --token TOKEN
 ```
 
-`exec`, `ls`, `create`, snapshots, jobs and ports are served by the daemon;
-exit codes and `--json` come back unchanged. `push` and `pull` also touch your
-local disk, so they need a host added by ssh (not `--address`).
+### Path B: grants, no ssh on the client
+
+The server prints one line and any number of clients import it. No install on
+the server's behalf, no tunnel, no per-client key, no `PATH` probe.
+
+```bash
+# on the server: which address should clients dial?
+serbox serve --ensure --bind 0.0.0.0 --advertise 10.0.0.5
+# serving on 0.0.0.0:7373
+# grant: serbox://10.0.0.5:7373#<token>
+#   on the client: serbox host add NAME --grant '<that line>'
+
+# on every client
+serbox host add prod --grant 'serbox://10.0.0.5:7373#<token>'
+serbox -H prod ls
+```
+
+`--advertise HOST` is remembered in `~/.serbox/serve-advertise` (`--no-advertise`
+clears it), and the advertised address must be one clients can reach, which
+usually means `--bind` listening on it too. `serve --json` always carries
+`advertise` and `grant` fields, so provisioning can read the grant instead of
+scraping the human output. Importing verifies the credential immediately: a
+wrong token fails at `host add` with the address it tried.
+
+Bootstrapping is still privileged — somebody has to install serbox, start the
+daemon and hand out that line — but it happens once on the server instead of on
+every client, and it can come from cloud-init or a systemd unit if no ssh access
+should exist at all.
+
+A grant is a bearer credential over **plaintext** TCP: anyone who can reach the
+port and holds the string can run commands. Publish the daemon port only on a
+private network (WireGuard, Tailscale, a private vSwitch) or behind a TLS
+terminator, **never on the open internet**, and if you do open it, restrict the
+firewall to the client addresses. `serbox host rm NAME` forgets a client
+locally; `serbox serve --rotate-token` invalidates every grant at once, after
+which clients import a fresh line.
+
+### Path C: a relay, no port and no ssh
+
+When the server cannot accept inbound connections at all, let the daemon dial
+out. serbox speaks plain newline-delimited JSON over TCP, so any TCP tunnel
+works and serbox needs no special mode:
+
+```bash
+# server: publish 127.0.0.1:7373 through a relay
+ngrok tcp 7373                    # prints tcp://0.tcp.ngrok.io:12345
+# or frpc: type="tcp", local_port=7373, remote_port=7373
+# or Tailscale, the closest thing to a private relay:
+serbox serve --ensure --bind 0.0.0.0 --advertise "$(tailscale ip -4)"
+
+# client: whatever address the relay handed out
+serbox host add prod --grant 'serbox://0.tcp.ngrok.io:12345#<token>'
+```
+
+Both ends only make outbound connections, so no firewall rule is needed and no
+ssh key is handed out. The price is a hop in the middle: a third-party relay
+sees the plaintext stream, tokens included, unless the tunnel is itself
+encrypted — which is why Tailscale or WireGuard beats a generic tunnel. A
+Cloudflare Tunnel works the same way, except that `cloudflared access tcp` runs
+a local proxy on the client, so it registers as `--address 127.0.0.1:PORT
+--token TOKEN` instead of a grant.
+
+### Credentials, revocation and scope
+
+Each host keeps its own token in `~/.serbox/hosts.json` (mode 0600), so servers
+never share credentials and switching is just `host use`. Rotate a server's
+token with `serbox serve --rotate-token`; ssh-added clients re-authorize with
+`serbox host add NAME ... --force`, grant clients with the fresh line.
+
+A token is not a weaker credential than an ssh key. On a box daemon it can run
+any serbox command — the daemon only ever executes its own binary, but `exec`
+still runs anything inside a box — and on a `--share DIR` daemon `serbox bash`
+runs host commands as the daemon's user. What a token buys is scope and
+revocation, one line per client and one command to invalidate them all, not less
+power. Treat it like a login on that server: keep `hosts.json` at 0600, never
+paste a grant into a repository or a CI log.
+
+`exec`, `ls`, `create`, snapshots, jobs, ports and the rest are served by the
+daemon; exit codes and `--json` come back unchanged. The box `push` and `pull`
+also touch your local disk, so they need a host added by ssh — not `--grant` or
+`--address` (`share push` and `share pull` have no such requirement, they move
+files on the server).
 
 For one directory instead of boxes, start the daemon with `--share DIR`. It then
 answers file requests for that directory, runs `serbox bash` commands, and

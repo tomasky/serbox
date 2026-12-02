@@ -730,7 +730,7 @@ async fn share_connect(host : HostRecord) -> @socket.Tcp {
     CliError::Failed(_, message) => raise CliError::Failed(1, message)
     _ => raise CliError::Failed(1, "cannot reach the daemon for '\{host.name}'")
   }
-  let addr = @socket.Addr::parse("127.0.0.1:\{host.local_port}") catch {
+  let addr = @socket.Addr::parse(host_dial(host)) catch {
     _ => raise CliError::Failed(1, "bad address for '\{host.name}'")
   }
   let conn = @socket.Tcp::connect(addr) catch {

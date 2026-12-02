@@ -79,12 +79,15 @@ async fn serve_info(port : Int32, token : String) -> @json.Json {
     Some(root) => root
     None => ""
   }
+  let advertise = serve_advertise()
   @json.Json::object(
     Map([
       ("port", @json.Json::number(port.to_double())),
       ("token", @json.Json::string(token)),
       ("version", @json.Json::string(serbox_version)),
       ("share", @json.Json::string(share)),
+      ("advertise", @json.Json::string(advertise)),
+      ("grant", @json.Json::string(grant_string(advertise, port, token))),
     ]),
   )
 }
@@ -427,8 +430,12 @@ async fn pump_client_to_child(
 /// Check that the daemon on `port` accepts this token, before trusting an
 /// existing listener. Two `SERBOX_HOME`s on one port would otherwise silently
 /// talk past each other.
-async fn serve_auth_probe(port : Int32, token : String) -> Bool {
-  let addr = @socket.Addr::parse("127.0.0.1:\{port}")
+async fn serve_auth_probe(
+  addr_host : String,
+  port : Int32,
+  token : String,
+) -> Bool {
+  let addr = @socket.Addr::parse("\{addr_host}:\{port}")
   let conn = @socket.Tcp::connect(addr)
   let auth = @json.Json::object(Map([("token", @json.Json::string(token))]))
   conn.write(auth.stringify() + "\n")
@@ -460,14 +467,25 @@ async fn serve_auth_probe(port : Int32, token : String) -> Bool {
 ///|
 /// A listener that accepts but never answers must not hang `host add` or
 /// `serve --restart` forever.
-async fn serve_auth_ok(port : Int32, token : String) -> Bool {
-  let result = @async.with_timeout_opt(3000, () => serve_auth_probe(port, token)) catch {
+async fn serve_auth_ok_at(
+  addr_host : String,
+  port : Int32,
+  token : String,
+) -> Bool {
+  let result = @async.with_timeout_opt(3000, () => {
+    serve_auth_probe(addr_host, port, token)
+  }) catch {
     _ => None
   }
   match result {
     Some(ok) => ok
     None => false
   }
+}
+
+///|
+async fn serve_auth_ok(port : Int32, token : String) -> Bool {
+  serve_auth_ok_at("127.0.0.1", port, token)
 }
 
 ///|
@@ -565,6 +583,29 @@ pub async fn cmd_serve(args : Args) -> Unit {
       _ => ()
     }
   }
+  match args.value("advertise") {
+    Some(addr) => {
+      let text = addr.trim().to_owned()
+      if text.length() == 0 {
+        raise usage_error("--advertise needs an address")
+      }
+      if text.contains(":") || text.contains("#") || text.contains("/") {
+        raise usage_error(
+          "bad --advertise '\{text}' (give a host name or IPv4 address, not a URL)",
+        )
+      }
+      ensure_dir(serbox_home()) catch {
+        _ => ()
+      }
+      write_text(serve_advertise_path(), text)
+    }
+    None => ()
+  }
+  if args.flag("no-advertise") {
+    @fs.remove(serve_advertise_path(), allow_missing=true) catch {
+      _ => ()
+    }
+  }
   if args.flag("rotate-token") {
     let bytes = match @env.rand(16) {
       Some(bytes) => bytes
@@ -640,6 +681,7 @@ pub async fn cmd_serve(args : Args) -> Unit {
       return
     }
     line("restarted the serbox daemon on \{bind}:\{port}\{serve_share_note()}")
+    print_grant(port, token)
     return
   }
   if args.flag("ensure") {
@@ -671,6 +713,7 @@ pub async fn cmd_serve(args : Args) -> Unit {
       return
     }
     line("serving on \{bind}:\{port}\{serve_share_note()}")
+    print_grant(port, token)
     return
   }
   if args.flag("daemon") {
@@ -681,7 +724,27 @@ pub async fn cmd_serve(args : Args) -> Unit {
   line(
     "serbox daemon on \{bind}:\{port}\{serve_share_note()} (token in \{serve_token_path()})",
   )
+  print_grant(port, token)
   serve_loop(bind, port)
+}
+
+///|
+/// The line that lets another machine use this daemon without ssh. Printed
+/// only when an address was advertised, because a grant naming 127.0.0.1 is
+/// useless elsewhere and misleading wherever it is pasted.
+async fn print_grant(port : Int32, token : String) -> Unit {
+  let advertise = serve_advertise()
+  if advertise.length() == 0 {
+    line(
+      "another machine can use this daemon: serbox serve --advertise <this-host>",
+    )
+    return
+  }
+  line("grant: \{grant_string(advertise, port, token)}")
+  line("  on the client: serbox host add NAME --grant '<that line>'")
+  line(
+    "  this is plaintext TCP: use it on a private network, WireGuard/Tailscale, or behind a TLS terminator",
+  )
 }
 
 ///|
@@ -880,6 +943,103 @@ async fn ssh_capture(host : String, command : String) -> Captured {
 }
 
 ///|
+/// The remote shell line that finds `serbox`: `command -v` for an install on
+/// PATH, then the directories an install actually lands in. `install.sh`
+/// defaults to `~/.local/bin`, which non-interactive ssh never has on PATH
+/// (bash reads only `$BASH_ENV` there, not `~/.bashrc`), so `command -v`
+/// alone fails on a perfectly good install.
+const REMOTE_FIND_BIN : String = "command -v serbox || for p in \"$HOME/.local/bin/serbox\" /usr/local/bin/serbox /snap/bin/serbox /usr/bin/serbox \"$HOME/.cargo/bin/serbox\"; do [ -x \"$p\" ] && echo \"$p\" && break; done; exit 0"
+
+///|
+/// Where `serbox` lives on a remote host, as an absolute path, or "" when it
+/// is nowhere we know about.
+async fn remote_find_bin(target : String) -> String {
+  ssh_capture(target, REMOTE_FIND_BIN).out.trim().to_owned()
+}
+
+///|
+/// Whether a host's daemon is reached over the network instead of through an
+/// ssh tunnel: what a `--grant` import records, and what a `--address` entry
+/// means once it names a real address.
+fn host_is_direct(host : HostRecord) -> Bool {
+  let addr = host.remote_host.trim().to_owned()
+  addr.length() > 0 &&
+  addr != "127.0.0.1" &&
+  addr != "localhost" &&
+  addr != "::1"
+}
+
+///|
+/// The `host:port` a client dials for this host: the local end of the tunnel,
+/// or the advertised address when there is no tunnel at all.
+fn host_dial(host : HostRecord) -> String {
+  if host_is_direct(host) {
+    "\{host.remote_host.trim()}:\{host.remote_port}"
+  } else {
+    "127.0.0.1:\{host.local_port}"
+  }
+}
+
+///|
+/// Where `serve --advertise` remembers the address clients should dial.
+pub fn serve_advertise_path() -> String {
+  path_join(serbox_home(), "serve-advertise")
+}
+
+///|
+/// The address this daemon tells clients to dial, or "" when it only listens
+/// on loopback and no address was advertised.
+pub async fn serve_advertise() -> String {
+  match read_text(serve_advertise_path()) {
+    Some(text) => text.trim().to_owned()
+    None => ""
+  }
+}
+
+///|
+/// The one line another machine imports to reach this daemon without ssh:
+/// address, port and token in a single string. Nothing authenticates the
+/// transport, so it is only as private as the network it travels over.
+fn grant_string(host : String, port : Int32, token : String) -> String {
+  if host.length() == 0 {
+    return ""
+  }
+  "serbox://\{host}:\{port}#\{token}"
+}
+
+///|
+/// Split `serbox://HOST:PORT#TOKEN` into its parts.
+fn parse_grant(blob : String) -> (String, Int32, String) raise CliError {
+  let text = blob.trim().to_owned()
+  let body = if text.has_prefix("serbox://") {
+    text[9:].to_owned()
+  } else {
+    text
+  }
+  let (endpoint, token) = match body.rev_find("#") {
+    Some(at) => (body[0:at].to_owned(), body[at + 1:].to_owned())
+    None => raise usage_error("bad --grant: expected serbox://HOST:PORT#TOKEN")
+  }
+  if token.length() == 0 {
+    raise usage_error("bad --grant: no token after '#'")
+  }
+  let (host, port_text) = match endpoint.rev_find(":") {
+    Some(at) => (endpoint[0:at].to_owned(), endpoint[at + 1:].to_owned())
+    None => raise usage_error("bad --grant: expected serbox://HOST:PORT#TOKEN")
+  }
+  if host.length() == 0 {
+    raise usage_error("bad --grant: no host before ':'")
+  }
+  let port = @string.parse_int(port_text) catch {
+    _ => raise usage_error("bad --grant: bad port '\{port_text}'")
+  }
+  if port <= 0 || port > 65535 {
+    raise usage_error("bad --grant: bad port '\{port_text}' (1-65535)")
+  }
+  (host, port, token)
+}
+
+///|
 /// Start (or restart) the ssh tunnel that exposes the remote daemon on
 /// `127.0.0.1:<local_port>`. The daemon itself only listens on the server's
 /// loopback, so the tunnel is the only way in and no port is exposed publicly.
@@ -950,12 +1110,18 @@ async fn start_tunnel(host : HostRecord) -> Unit {
     token: host.token,
     tunnel_pid: pid,
     created_at: host.created_at,
+    remote_host: host.remote_host,
   }
   upsert_host(updated)
 }
 
 ///|
 async fn ensure_tunnel(host : HostRecord) -> Unit {
+  if host_is_direct(host) {
+    // No tunnel to keep alive: the daemon answers on the network, and a dead
+    // one shows up as a connect error with its address in the message.
+    return
+  }
   if local_port_open(host.local_port) {
     // A tunnel that died leaves the port free, but another process may have
     // taken it. Only trust the port when our tunnel process is still ours.
@@ -1057,7 +1223,7 @@ async fn remote_files(host : HostRecord, argv : Array[String]) -> Int32? {
   if host.target.trim().length() == 0 {
     raise CliError::Failed(
       4,
-      "host '\{host.name}' was added with --address, so push/pull cannot see its files; add it with ssh instead",
+      "host '\{host.name}' was added with --grant or --address, so push/pull cannot see its files; add it with ssh instead",
     )
   }
   let stamp = match @env.rand(8) {
@@ -1256,11 +1422,20 @@ async fn cleanup_remote(target : String, path : String) -> Unit {
 /// stream its output back.
 async fn remote_exec(host : HostRecord, argv : Array[String]) -> Int32 {
   ensure_tunnel(host)
-  let addr = @socket.Addr::parse("127.0.0.1:\{host.local_port}") catch {
-    _ => raise CliError::Failed(1, "bad tunnel address for '\{host.name}'")
+  let addr = @socket.Addr::parse(host_dial(host)) catch {
+    _ =>
+      raise CliError::Failed(
+        1,
+        "bad address for '\{host.name}'; add it again with `serbox host add`",
+      )
   }
+  let dial = host_dial(host)
   let conn = @socket.Tcp::connect(addr) catch {
-    _ => raise CliError::Failed(1, "cannot reach the tunnel for '\{host.name}'")
+    _ =>
+      raise CliError::Failed(
+        1,
+        "cannot reach the daemon for '\{host.name}' at \{dial}",
+      )
   }
   let wants_stdin = command_needs_stdin(argv)
   let auth = @json.Json::object(
@@ -1477,6 +1652,14 @@ async fn read_remote_frames(conn : @socket.Tcp, code : ExitBox) -> Unit {
 /// is the only command that does not go through the daemon, because a terminal
 /// has to be allocated by ssh itself.
 async fn ssh_interactive(host : HostRecord, argv : Array[String]) -> Int32 {
+  if host.target.trim().length() == 0 {
+    // A terminal has to be allocated by ssh, and a grant host has no ssh
+    // target to allocate it on.
+    raise CliError::Failed(
+      4,
+      "host '\{host.name}' was added with --grant or --address, so it has no ssh target for an interactive shell; use `serbox -H \{host.name} exec BOX -- CMD`, or add the host with ssh",
+    )
+  }
   let command = remote_command(host, argv)
   @process.run("ssh", [
     "-t",
@@ -1550,7 +1733,17 @@ pub async fn cmd_host_add(args : Args) -> Unit {
       "bad host name '\{name}' (lowercase letters, digits, _ and -)",
     )
   }
-  if args.value("address") is Some(_) {
+  if args.value("grant") is Some(_) {
+    if args.value("address") is Some(_) ||
+      args.value("token") is Some(_) ||
+      args.value("port") is Some(_) ||
+      args.flag("install") ||
+      args.arg_opt(1) is Some(_) {
+      raise usage_error(
+        "--grant takes nothing else: give the host name and the grant line from `serbox serve`",
+      )
+    }
+  } else if args.value("address") is Some(_) {
     if args.value("token") is None {
       raise usage_error("--address needs --token")
     }
@@ -1579,18 +1772,12 @@ pub async fn cmd_host_add(args : Args) -> Unit {
       }
     None => ()
   }
-  let record = match args.value("address") {
-    // A pre-made tunnel (or a local daemon) is useful in tests and in setups
-    // where ssh is handled by something else.
-    Some(address) => {
-      let (host_part, port) = parse_address(address)
-      if host_part != "127.0.0.1" && host_part != "localhost" {
-        raise usage_error("--address must be 127.0.0.1:PORT")
-      }
-      let token = match args.value("token") {
-        Some(token) if token.trim().length() > 0 => token
-        _ => raise usage_error("--address needs a non-empty --token")
-      }
+  let record = match args.value("grant") {
+    // The whole point of a grant: nothing about this host is discovered by
+    // ssh. Another machine's `serve` printed address, port and token, and this
+    // record is all the client needs to talk to it.
+    Some(blob) => {
+      let (addr, port, token) = parse_grant(blob)
       let host : HostRecord = {
         name,
         target: "",
@@ -1600,119 +1787,162 @@ pub async fn cmd_host_add(args : Args) -> Unit {
         token,
         tunnel_pid: 0,
         created_at: now_secs(),
+        remote_host: addr,
       }
       host
     }
-    None => {
-      let target = args.arg(1, "user@host")
-      if !valid_ssh_target(target) {
-        raise usage_error(
-          "bad ssh target '\{target}' (expected USER@HOST, not starting with '-')",
-        )
-      }
-      let remote_port = match args.value("port") {
-        Some(text) => {
-          let port = @string.parse_int(text) catch {
-            _ => raise usage_error("bad --port '\{text}' (1-65535)")
+    None =>
+      match args.value("address") {
+        // A pre-made tunnel (or a local daemon) is useful in tests and in setups
+        // where ssh is handled by something else.
+        Some(address) => {
+          let (host_part, port) = parse_address(address)
+          if host_part != "127.0.0.1" && host_part != "localhost" {
+            raise usage_error("--address must be 127.0.0.1:PORT")
           }
-          if port <= 0 || port > 65535 {
-            raise usage_error("bad --port '\{text}' (1-65535)")
+          let token = match args.value("token") {
+            Some(token) if token.trim().length() > 0 => token
+            _ => raise usage_error("--address needs a non-empty --token")
           }
-          port
+          let host : HostRecord = {
+            name,
+            target: "",
+            remote_bin: "",
+            remote_port: port,
+            local_port: port,
+            token,
+            tunnel_pid: 0,
+            created_at: now_secs(),
+            remote_host: "127.0.0.1",
+          }
+          host
         }
-        None => DEFAULT_SERVE_PORT
-      }
-      let found = ssh_capture(target, "command -v serbox || true")
-      let bin = found.out.trim().to_owned()
-      if bin.length() == 0 {
-        if !args.flag("install") {
-          raise CliError::Failed(
-            4,
-            "serbox is not installed on \{target}; rerun with --install, or install it there first",
+        None => {
+          let target = args.arg(1, "user@host")
+          if !valid_ssh_target(target) {
+            raise usage_error(
+              "bad ssh target '\{target}' (expected USER@HOST, not starting with '-')",
+            )
+          }
+          let remote_port = match args.value("port") {
+            Some(text) => {
+              let port = @string.parse_int(text) catch {
+                _ => raise usage_error("bad --port '\{text}' (1-65535)")
+              }
+              if port <= 0 || port > 65535 {
+                raise usage_error("bad --port '\{text}' (1-65535)")
+              }
+              port
+            }
+            None => DEFAULT_SERVE_PORT
+          }
+          let mut bin = remote_find_bin(target)
+          if bin.length() == 0 {
+            if !args.flag("install") {
+              raise CliError::Failed(
+                4,
+                "serbox is not installed on \{target}; rerun with --install, or install it there first",
+              )
+            }
+            line("installing serbox on \{target}")
+            let installed = ssh_capture(
+              target, "curl -LsSf https://raw.githubusercontent.com/tomasky/serbox/main/install.sh | bash",
+            )
+            if installed.code != 0 {
+              raise CliError::Failed(
+                1,
+                "install failed: \{installed.err.trim()}",
+              )
+            }
+            bin = remote_find_bin(target)
+            if bin.length() == 0 {
+              raise CliError::Failed(
+                1,
+                "serbox was installed on \{target} but cannot be found: looked in " +
+                "PATH, ~/.local/bin, /usr/local/bin, /snap/bin and /usr/bin. " +
+                "Put it where ssh finds it, for example " +
+                "`curl -LsSf https://raw.githubusercontent.com/tomasky/serbox/main/install.sh | sudo bash -s -- --install-dir /usr/local/bin`",
+              )
+            }
+          }
+          let started = ssh_capture(
+            target,
+            "\{shell_quote(bin)} serve --ensure --json --port \{remote_port}",
           )
-        }
-        line("installing serbox on \{target}")
-        let installed = ssh_capture(
-          target, "curl -LsSf https://raw.githubusercontent.com/tomasky/serbox/main/install.sh | bash",
-        )
-        if installed.code != 0 {
-          raise CliError::Failed(1, "install failed: \{installed.err.trim()}")
-        }
-        let again = ssh_capture(target, "command -v serbox || true")
-        if again.out.trim().length() == 0 {
-          raise CliError::Failed(
-            1, "serbox was installed but is not on PATH for non-interactive ssh",
-          )
-        }
-      }
-      let bin = ssh_capture(target, "command -v serbox || true").out
-        .trim()
-        .to_owned()
-      let started = ssh_capture(
-        target,
-        "\{shell_quote(bin)} serve --ensure --json --port \{remote_port}",
-      )
-      if started.code != 0 {
-        raise CliError::Failed(
-          1,
-          "could not start the daemon on \{target}: \{started.err.trim()}",
-        )
-      }
-      let info = @json.parse(started.out.trim().to_owned()) catch {
-        _ =>
-          raise CliError::Failed(
-            1,
-            "unexpected answer from \{target}: \{started.out.trim()}",
-          )
-      }
-      let (port, token, version) = match info {
-        @json.Json::Object(fields) => {
-          let port = match fields.get("port") {
-            Some(@json.Json::Number(value, ..)) => value.to_int()
-            _ => remote_port
+          if started.code != 0 {
+            raise CliError::Failed(
+              1,
+              "could not start the daemon on \{target}: \{started.err.trim()}",
+            )
           }
-          let token = match fields.get("token") {
-            Some(@json.Json::String(value)) => value
-            _ => ""
+          let info = @json.parse(started.out.trim().to_owned()) catch {
+            _ =>
+              raise CliError::Failed(
+                1,
+                "unexpected answer from \{target}: \{started.out.trim()}",
+              )
           }
-          let version = match fields.get("version") {
-            Some(@json.Json::String(value)) => value
-            _ => ""
+          let (port, token, version) = match info {
+            @json.Json::Object(fields) => {
+              let port = match fields.get("port") {
+                Some(@json.Json::Number(value, ..)) => value.to_int()
+                _ => remote_port
+              }
+              let token = match fields.get("token") {
+                Some(@json.Json::String(value)) => value
+                _ => ""
+              }
+              let version = match fields.get("version") {
+                Some(@json.Json::String(value)) => value
+                _ => ""
+              }
+              (port, token, version)
+            }
+            _ => (remote_port, "", "")
           }
-          (port, token, version)
+          if token.length() == 0 {
+            raise CliError::Failed(
+              1,
+              "the daemon on \{target} returned no token",
+            )
+          }
+          if version != serbox_version {
+            raise CliError::Failed(
+              1,
+              "serbox on \{target} is \{version}, this CLI is \{serbox_version}; update the server with `serbox update`",
+            )
+          }
+          let host : HostRecord = {
+            name,
+            target,
+            remote_bin: bin,
+            remote_port: port,
+            local_port: free_local_port(),
+            token,
+            tunnel_pid: 0,
+            created_at: now_secs(),
+            remote_host: "127.0.0.1",
+          }
+          host
         }
-        _ => (remote_port, "", "")
       }
-      if token.length() == 0 {
-        raise CliError::Failed(1, "the daemon on \{target} returned no token")
-      }
-      if version != serbox_version {
-        raise CliError::Failed(
-          1,
-          "serbox on \{target} is \{version}, this CLI is \{serbox_version}; update the server with `serbox update`",
-        )
-      }
-      let host : HostRecord = {
-        name,
-        target,
-        remote_bin: bin,
-        remote_port: port,
-        local_port: free_local_port(),
-        token,
-        tunnel_pid: 0,
-        created_at: now_secs(),
-      }
-      host
-    }
   }
   if record.target.trim().length() == 0 {
-    // An --address host has no tunnel to verify, so check the daemon directly:
-    // adding a host with a wrong token should fail now, not on first use.
-    let ok = serve_auth_ok(record.local_port, record.token) catch { _ => false }
+    // A host with no tunnel to verify: what a `--grant` line or `--address`
+    // produced. Check the daemon directly, so a wrong token fails now instead
+    // of on first use.
+    let (dial_addr, dial_port) = if host_is_direct(record) {
+      (record.remote_host.trim().to_owned(), record.remote_port)
+    } else {
+      ("127.0.0.1", record.local_port)
+    }
+    let ok = serve_auth_ok_at(dial_addr, dial_port, record.token) catch {
+      _ => false
+    }
     if !ok {
       raise CliError::Failed(
         1,
-        "the daemon at 127.0.0.1:\{record.local_port} rejected this token",
+        "the daemon at \{host_dial(record)} rejected this token; check the grant line or `serbox host ls`",
       )
     }
   }
@@ -1739,7 +1969,10 @@ pub async fn cmd_host_add(args : Args) -> Unit {
     return
   }
   let addr = "127.0.0.1:\{saved.local_port}"
-  if saved.target.trim().length() > 0 {
+  if host_is_direct(saved) {
+    line("host \{name} added (grant for \{host_dial(saved)})")
+    line("  no ssh, no tunnel: commands connect to that address directly")
+  } else if saved.target.trim().length() > 0 {
     line("host \{name} added (\{saved.target})")
     line("  daemon   \{addr} -> \{saved.target}:127.0.0.1:\{saved.remote_port}")
   } else {
@@ -1786,7 +2019,10 @@ pub async fn cmd_host_ls(_args : Args) -> Unit {
     } else {
       false
     }
-    let state = if host.target.trim().length() == 0 {
+    let state = if host_is_direct(host) {
+      // No tunnel and no cheap probe: the address is what it will dial.
+      "grant"
+    } else if host.target.trim().length() == 0 {
       if open {
         "external"
       } else {
@@ -1811,7 +2047,7 @@ pub async fn cmd_host_ls(_args : Args) -> Unit {
         "-"
       },
       state,
-      "127.0.0.1:\{host.local_port}",
+      host_dial(host),
     ])
     items.push(
       @json.Json::object(
@@ -1820,6 +2056,7 @@ pub async fn cmd_host_ls(_args : Args) -> Unit {
           ("target", @json.Json::string(host.target)),
           ("state", @json.Json::string(state)),
           ("port", @json.Json::number(host.local_port.to_double())),
+          ("address", @json.Json::string(host_dial(host))),
           (
             "current",
             @json.Json::boolean(current.length() > 0 && current == host.name),
@@ -1835,7 +2072,7 @@ pub async fn cmd_host_ls(_args : Args) -> Unit {
     line("no remote hosts; add one with `serbox host add prod user@server`")
     return
   }
-  out(render_table(["NAME", "TARGET", "STATE", "TUNNEL"], rows))
+  out(render_table(["NAME", "TARGET", "STATE", "ADDRESS"], rows))
 }
 
 ///|

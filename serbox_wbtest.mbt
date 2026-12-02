@@ -133,3 +133,70 @@ test "shell single quoting keeps values literal" {
   assert_eq(shell_single_quote("it's"), "'it'\\''s'")
   assert_eq(shell_single_quote("$HOME `id`"), "'$HOME `id`'")
 }
+
+///|
+test "a grant round-trips and rejects malformed lines" {
+  // What `serve` prints and `host add --grant` accepts must be the same shape.
+  let grant = grant_string("10.0.0.5", 7373, "abc123")
+  assert_eq(grant, "serbox://10.0.0.5:7373#abc123")
+  let (host, port, token) = parse_grant(grant)
+  assert_eq(host, "10.0.0.5")
+  assert_eq(port, 7373)
+  assert_eq(token, "abc123")
+  // A bare HOST:PORT#TOKEN, and one pasted with surrounding whitespace.
+  let (h2, p2, t2) = parse_grant("  example.com:9000#ff00  ")
+  assert_eq(h2, "example.com")
+  assert_eq(p2, 9000)
+  assert_eq(t2, "ff00")
+  // No address advertised means no grant to hand out.
+  assert_eq(grant_string("", 7373, "abc"), "")
+}
+
+///|
+/// A tunnel host and a grant host must dial different addresses: the tunnel
+/// listens on the client, a grant points at the server.
+test "tunnel hosts dial loopback, grant hosts dial the advertised address" {
+  let tunnel : HostRecord = {
+    name: "t",
+    target: "me@server",
+    remote_bin: "/usr/local/bin/serbox",
+    remote_port: 7373,
+    local_port: 41111,
+    token: "abc",
+    tunnel_pid: 0,
+    created_at: 0L,
+    remote_host: "127.0.0.1",
+  }
+  assert_true(!host_is_direct(tunnel))
+  assert_eq(host_dial(tunnel), "127.0.0.1:41111")
+
+  let grant : HostRecord = {
+    name: "g",
+    target: "",
+    remote_bin: "",
+    remote_port: 7373,
+    local_port: 7373,
+    token: "abc",
+    tunnel_pid: 0,
+    created_at: 0L,
+    remote_host: "10.0.0.5",
+  }
+  assert_true(host_is_direct(grant))
+  assert_eq(host_dial(grant), "10.0.0.5:7373")
+}
+
+///|
+/// `hosts.json` written before `remote_host` existed must keep its hosts.
+test "old host records gain a loopback address instead of vanishing" {
+  let old = @json.parse(
+    "[{\"name\":\"t\",\"target\":\"me@server\",\"remote_bin\":\"serbox\"," +
+    "\"remote_port\":7373,\"local_port\":41111,\"token\":\"abc\"," +
+    "\"tunnel_pid\":0,\"created_at\":\"1700000000\"}]",
+  )
+  let hosts : Array[HostRecord] = @json.from_json(fill_host_defaults(old)) catch {
+    _ => abort("an old hosts.json must still decode")
+  }
+  assert_eq(hosts.length(), 1)
+  assert_eq(hosts[0].remote_host, "127.0.0.1")
+  assert_eq(hosts[0].name, "t")
+}

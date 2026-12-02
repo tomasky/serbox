@@ -760,9 +760,10 @@ async fn dispatch(command : String, rest : Array[String]) -> Unit {
       cmd_serve(
         parse_args(
           rest,
-          with_common(["port", "bind", "share"], []).0,
+          with_common(["port", "bind", "share", "advertise"], []).0,
           with_common([], [
             "ensure", "daemon", "print-token", "rotate-token", "restart", "no-share",
+            "no-advertise",
           ]).1,
         ),
       )
@@ -785,7 +786,7 @@ async fn dispatch(command : String, rest : Array[String]) -> Unit {
               cmd_host_add(
                 parse_args(
                   rest_tail(rest),
-                  with_common(["port", "address", "token"], []).0,
+                  with_common(["port", "address", "token", "grant"], []).0,
                   with_common([], ["install", "force"]).1,
                 ),
               )
@@ -860,6 +861,7 @@ pub async fn print_usage() -> Unit {
     ["skills install", "install agent skills"],
     ["host add/ls/use/rm", "control other servers"],
     ["serve", "run the daemon a client talks to"],
+    ["host add --grant", "join a daemon with no ssh"],
     ["share ls|cat|get|put|push|pull", "work in a server's shared directory"],
     ["bash", "run a command on a server's shared host"],
     ["doctor", "check the host"],
@@ -909,12 +911,16 @@ pub async fn print_command_help(command : String) -> Unit {
     "host" =>
       "serbox host add NAME USER@HOST [--port P] [--install] [--force]\n" +
       "serbox host add NAME --address 127.0.0.1:P --token T\n" +
+      "serbox host add NAME --grant 'serbox://HOST:PORT#TOKEN'\n" +
       "serbox host ls | use NAME|local | current | rm NAME\n" +
       "serbox hosts   (short for host ls)"
     "serve" =>
       "serbox serve [--port P] [--bind ADDR] [--ensure|--restart|--daemon]\n" +
+      "              [--advertise HOST] [--no-advertise]\n" +
       "              [--share DIR] [--no-share]\n" +
       "              [--print-token|--rotate-token] [--json]\n" +
+      "--advertise HOST prints a `serbox host add NAME --grant ...` line that\n" +
+      "another machine imports without ssh. Plaintext TCP: private network only.\n" +
       "--share serves DIR (share ls|cat|get|put|push|pull) and runs\n" +
       "`serbox bash` commands at DIR; box commands are refused while it is set."
     "bash" =>

@@ -456,6 +456,10 @@ pub(all) struct HostRecord {
   /// ssh tunnel process, so `host rm` can stop it.
   mut tunnel_pid : Int32
   mut created_at : Int64
+  /// The host a client dials. `127.0.0.1` when the daemon is reached through
+  /// an ssh tunnel or a pre-made local one; the advertised address when the
+  /// host was imported from a `--grant` blob and is reached directly.
+  mut remote_host : String
 }
 
 ///|
@@ -464,12 +468,37 @@ pub fn hosts_path() -> String {
 }
 
 ///|
+/// `hosts.json` gained `remote_host` after it shipped. Fill the field in
+/// before decoding, so an older file keeps its hosts instead of decoding to
+/// none at all.
+fn fill_host_defaults(json : @json.Json) -> @json.Json {
+  match json {
+    @json.Json::Array(items) => {
+      let out : Array[@json.Json] = []
+      for item in items {
+        match item {
+          @json.Json::Object(fields) => {
+            if !fields.contains("remote_host") {
+              fields.set("remote_host", @json.Json::string("127.0.0.1"))
+            }
+            out.push(@json.Json::object(fields))
+          }
+          _ => out.push(item)
+        }
+      }
+      @json.Json::array(out)
+    }
+    _ => json
+  }
+}
+
+///|
 pub async fn all_hosts() -> Array[HostRecord] {
   match read_text(hosts_path()) {
     None => []
     Some(text) => {
       let json = @json.parse(text) catch { _ => return [] }
-      let hosts : Array[HostRecord] = @json.from_json(json) catch {
+      let hosts : Array[HostRecord] = @json.from_json(fill_host_defaults(json)) catch {
         _ => return []
       }
       hosts
